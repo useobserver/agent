@@ -829,6 +829,93 @@ export type HeartbeatConfig = z.infer<typeof HeartbeatConfigSchema>;
 export const AlertConfigSchema = z.object({}).strict();
 export type AlertConfig = z.infer<typeof AlertConfigSchema>;
 
+// runtime: cloud-evaluated (no agent).
+//
+// Third-party check: the status a provider reports for itself on its public
+// status page (Stripe, AWS, Cloudflare, ...), read by the cloud from the
+// page's official machine-readable feed (apps/web lib/third-party). One fetch
+// per feed serves every org; a feed is polled only while a check uses it.
+//
+// provider    catalog slug when the page came from the built-in catalog;
+//             absent for a page the operator pasted.
+// platform    which reader parses the feed (Statuspage, incident.io, ...,
+//             or "feed": a plain RSS / Atom feed that only says whether an
+//             incident is open).
+// page_url    the human status page, linked from the console and, when the
+//             check is on a status page, from its Third-party section.
+// feed_url    platform "feed" only: the RSS / Atom URL read.
+// page_id     platform "status_io": the Status.io page id; "statuspal": the
+//             page's Statuspal subdomain; "uptime_kuma": the status page
+//             slug; "cachet": "v2" for a Cachet 2.x API (absent = Cachet 3).
+// components  what the operator picked (id as the provider publishes it,
+//             name kept for display). Empty = the provider's overall status.
+// regions     platform "gcp" only: locations an incident must touch to count.
+export const THIRD_PARTY_PLATFORMS = Object.freeze([
+  "statuspage",
+  "incident_io",
+  "instatus",
+  "better_stack",
+  "status_io",
+  "gcp",
+  "aws",
+  "slack",
+  "feed",
+  "sorry",
+  "statuspal",
+  "cachet",
+  "uptime_kuma",
+  "openstatus",
+  "cstate",
+  "observer",
+] as const);
+export type ThirdPartyPlatform = (typeof THIRD_PARTY_PLATFORMS)[number];
+export const THIRD_PARTY_MAX_COMPONENTS = 50;
+export const ThirdPartyComponentSchema = z
+  .object({
+    id: z.string().min(1).max(200),
+    name: z.string().min(1).max(200),
+    group: z.string().max(200).nullable().optional(),
+  })
+  .strict();
+export const ThirdPartyConfigSchema = z
+  .object({
+    provider: z
+      .string()
+      .regex(/^[a-z0-9][a-z0-9-]{0,63}$/, "provider must be a catalog slug (lowercase letters, digits, dashes)")
+      .optional(),
+    platform: z.enum(THIRD_PARTY_PLATFORMS),
+    page_url: httpUrl().max(2048),
+    feed_url: httpUrl().max(2048).optional(),
+    page_id: z
+      .string()
+      .regex(/^[A-Za-z0-9_-]{1,64}$/, "page_id must be the provider's page id")
+      .optional(),
+    components: z.array(ThirdPartyComponentSchema).max(THIRD_PARTY_MAX_COMPONENTS).default([]),
+    regions: z.array(z.string().min(1).max(100)).max(THIRD_PARTY_MAX_COMPONENTS).default([]),
+  })
+  .strict()
+  .superRefine((c, ctx) => {
+    if (c.platform === "feed" && !c.feed_url) {
+      ctx.addIssue({ code: "custom", path: ["feed_url"], message: "feed_url is required for platform feed" });
+    }
+    if (c.platform === "status_io" && !c.page_id) {
+      ctx.addIssue({ code: "custom", path: ["page_id"], message: "page_id is required for platform status_io" });
+    }
+    if (c.platform === "statuspal" && !c.page_id) {
+      ctx.addIssue({ code: "custom", path: ["page_id"], message: "page_id (the Statuspal subdomain) is required for platform statuspal" });
+    }
+    if (c.platform === "uptime_kuma" && !c.page_id) {
+      ctx.addIssue({ code: "custom", path: ["page_id"], message: "page_id (the status page slug) is required for platform uptime_kuma" });
+    }
+    if (c.platform === "cachet" && c.page_id && c.page_id !== "v2") {
+      ctx.addIssue({ code: "custom", path: ["page_id"], message: "page_id for platform cachet is \"v2\" (Cachet 2.x) or absent (Cachet 3)" });
+    }
+    if (c.platform === "aws" && c.components.length === 0) {
+      ctx.addIssue({ code: "custom", path: ["components"], message: "pick at least one AWS service and region" });
+    }
+  });
+export type ThirdPartyConfig = z.infer<typeof ThirdPartyConfigSchema>;
+
 // runtime: shipped
 //
 // Custom probe source. The probe FUNCTION lives in the customer's agent

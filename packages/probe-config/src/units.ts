@@ -111,6 +111,7 @@ export const PROBE_VALUE_UNITS: Readonly<Record<ProbeType, UnitEntry>> = Object.
   manual: { unit: null, description: "no measured value; the status is set by hand or by an open incident" },
   heartbeat: { unit: "s", description: "seconds since the last successful ping" },
   alert: { unit: null, description: "worst firing alert as a score: 0 none, 1 degraded, 2 unhealthy" },
+  third_party: { unit: null, description: "worst state the provider reports for the picked components: 0 operational, 1 degraded, 2 outage" },
 });
 
 function pick(entry: UnitEntry, config: Config): ProbeValueUnit {

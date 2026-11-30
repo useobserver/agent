@@ -1,0 +1,95 @@
+{
+  "type": "object",
+  "properties": {
+    "provider": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"
+    },
+    "platform": {
+      "type": "string",
+      "enum": [
+        "statuspage",
+        "incident_io",
+        "instatus",
+        "better_stack",
+        "status_io",
+        "gcp",
+        "aws",
+        "slack",
+        "feed",
+        "sorry",
+        "statuspal",
+        "cachet",
+        "uptime_kuma",
+        "openstatus",
+        "cstate",
+        "observer"
+      ]
+    },
+    "page_url": {
+      "type": "string",
+      "maxLength": 2048,
+      "format": "uri"
+    },
+    "feed_url": {
+      "type": "string",
+      "maxLength": 2048,
+      "format": "uri"
+    },
+    "page_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "components": {
+      "default": [],
+      "maxItems": 50,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          },
+          "group": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 200
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "regions": {
+      "default": [],
+      "maxItems": 50,
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 100
+      }
+    }
+  },
+  "required": [
+    "platform",
+    "page_url"
+  ],
+  "additionalProperties": false
+}

@@ -14,7 +14,7 @@ import type { SourceType } from "./definition";
 export const MIN_SUPPORTED_AGENT_VERSION = "1.6.0";
 
 /** Types the cloud evaluates itself; never sent to an agent. */
-export const CLOUD_EVALUATED_SOURCE_TYPES = Object.freeze(["manual", "heartbeat", "alert"] as const);
+export const CLOUD_EVALUATED_SOURCE_TYPES = Object.freeze(["manual", "heartbeat", "alert", "third_party"] as const);
 
 /** First agent version that runs each source type. Types older than MIN_SUPPORTED say MIN_SUPPORTED. */
 export const SOURCE_TYPE_MIN_AGENT_VERSION: Readonly<Record<SourceType, string>> = Object.freeze({

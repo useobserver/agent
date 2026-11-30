@@ -33,6 +33,9 @@ export const PROBE_TYPES = Object.freeze([
   // (Alertmanager, Grafana, Datadog, CloudWatch, generic JSON) routed by the
   // cloud's intake rules (apps/web lib/alert-intake). Never sent to an agent.
   "alert",
+  // Cloud-evaluated, agentless: the status a provider reports on its public
+  // status page, read from the page's official feed (apps/web lib/third-party).
+  "third_party",
 ] as const);
 
 export type ProbeType = (typeof PROBE_TYPES)[number];
