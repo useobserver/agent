@@ -19,13 +19,15 @@ const candidates = [
 ];
 const file = candidates.find((p) => existsSync(p));
 
-type Step = { id?: string; uses?: string; run?: string; with?: Record<string, string> };
+type Step = { id?: string; name?: string; uses?: string; run?: string; with?: Record<string, string> };
+
+function steps(): Step[] {
+  const wf = Bun.YAML.parse(readFileSync(file!, "utf8")) as { jobs: Record<string, { steps: Step[] }> };
+  return Object.values(wf.jobs).flatMap((j) => j.steps);
+}
 
 function releaseStep(): Step {
-  const wf = Bun.YAML.parse(readFileSync(file!, "utf8")) as { jobs: Record<string, { steps: Step[] }> };
-  const step = Object.values(wf.jobs)
-    .flatMap((j) => j.steps)
-    .find((s) => s.uses?.startsWith("softprops/action-gh-release"));
+  const step = steps().find((s) => s.uses?.startsWith("softprops/action-gh-release"));
   if (!step?.with) throw new Error("agent-release.yml: release step not found");
   return step;
 }
@@ -62,5 +64,17 @@ describe.skipIf(!file)("agent-release.yml pre-release flags", () => {
       expect(evaluate(w!.prerelease, tag)).toBe("true");
       expect(evaluate(w!.make_latest, tag)).toBe("false");
     }
+  });
+});
+
+// The cloud templates fetch releases/latest/download/install.sh at a VM's
+// first boot (falling back to use.observer), so every release carries it.
+describe.skipIf(!file)("agent-release.yml attaches the install script", () => {
+  it("uploads install.sh and lists it in SHA256SUMS.txt", () => {
+    const files = String(releaseStep().with!.files).split("\n").map((f) => f.trim());
+    expect(files).toContain("dist/install.sh");
+    const sums = steps().find((s) => s.name === "Generate checksums");
+    expect(sums?.run).toContain("cp ../install.sh install.sh");
+    expect(sums?.run).toMatch(/shasum -a 256 [^\n]*install\.sh > SHA256SUMS\.txt/);
   });
 });

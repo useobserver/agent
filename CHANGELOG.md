@@ -6,6 +6,7 @@ The image tags `1`, `1.x` and `latest` track the newest 1.x release.
 ## Unreleased
 
 - Deploy templates for AWS (CloudFormation), Azure, Google Cloud (Cloud Shell) and Oracle Cloud (Resource Manager) put the agent on a small VM inside your own cloud network, so it can check private services there. Each opens no inbound port and installs the agent with the install script.
+- The install script is now `install.sh` in this repository, and every release attaches it and lists it in `SHA256SUMS.txt`. The cloud templates and the cloud-init user data fetch it from the latest release, falling back to `use.observer`.
 
 ## 1.8.4 (2026-11-21)
 

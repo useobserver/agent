@@ -148,7 +148,8 @@ user data, which programs on the VM can read.
 #cloud-config
 runcmd:
   - |
-    curl -fsSL --retry 5 https://use.observer/install.sh -o /tmp/observer-install.sh &&
+    { curl -fsSL --retry 5 https://github.com/useobserver/agent/releases/latest/download/install.sh -o /tmp/observer-install.sh ||
+      curl -fsSL --retry 5 https://use.observer/install.sh -o /tmp/observer-install.sh; } &&
       AGENT_KEY="obs_live_..." sh /tmp/observer-install.sh
     rm -f /tmp/observer-install.sh
 ```
@@ -175,6 +176,11 @@ The templates: [`render.yaml`](render.yaml), [`fly.toml`](fly.toml) and
 root (where the platforms look), the Railway template spec in
 [`deploy/railway/`](deploy/railway/) and the Dokploy template in
 [`deploy/dokploy/`](deploy/dokploy/).
+
+The install script is [`install.sh`](install.sh) at the repository root, the
+same file `https://use.observer/install.sh` serves. Every release attaches it
+and lists it in `SHA256SUMS.txt`; the cloud templates fetch it from the latest
+release and fall back to `use.observer`.
 
 ## Probe types
 

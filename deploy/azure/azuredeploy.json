@@ -5,7 +5,7 @@
     "_generator": {
       "name": "bicep",
       "version": "0.49.2.45890",
-      "templateHash": "9861490321573242493"
+      "templateHash": "9919407669688665556"
     },
     "description": "Observer Agent on a small Linux VM in your own Azure network. Outbound only."
   },
@@ -203,7 +203,7 @@
         "typeHandlerVersion": "2.1",
         "autoUpgradeMinorVersion": true,
         "protectedSettings": {
-          "commandToExecute": "[format('curl -fsSL --retry 5 https://use.observer/install.sh -o /tmp/observer-install.sh && AGENT_KEY=''{0}'' sh /tmp/observer-install.sh --cloud-url ''{1}'' && rm -f /tmp/observer-install.sh', parameters('agentKey'), parameters('cloudServerUrl'))]"
+          "commandToExecute": "[format('{{ curl -fsSL --retry 5 https://github.com/useobserver/agent/releases/latest/download/install.sh -o /tmp/observer-install.sh || curl -fsSL --retry 5 https://use.observer/install.sh -o /tmp/observer-install.sh; }} && AGENT_KEY=''{0}'' sh /tmp/observer-install.sh --cloud-url ''{1}'' && rm -f /tmp/observer-install.sh', parameters('agentKey'), parameters('cloudServerUrl'))]"
         }
       },
       "dependsOn": [

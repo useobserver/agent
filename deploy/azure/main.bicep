@@ -164,7 +164,7 @@ resource install 'Microsoft.Compute/virtualMachines/extensions@2024-07-01' = {
     typeHandlerVersion: '2.1'
     autoUpgradeMinorVersion: true
     protectedSettings: {
-      commandToExecute: 'curl -fsSL --retry 5 https://use.observer/install.sh -o /tmp/observer-install.sh && AGENT_KEY=\'${agentKey}\' sh /tmp/observer-install.sh --cloud-url \'${cloudServerUrl}\' && rm -f /tmp/observer-install.sh'
+      commandToExecute: '{ curl -fsSL --retry 5 https://github.com/useobserver/agent/releases/latest/download/install.sh -o /tmp/observer-install.sh || curl -fsSL --retry 5 https://use.observer/install.sh -o /tmp/observer-install.sh; } && AGENT_KEY=\'${agentKey}\' sh /tmp/observer-install.sh --cloud-url \'${cloudServerUrl}\' && rm -f /tmp/observer-install.sh'
     }
   }
 }

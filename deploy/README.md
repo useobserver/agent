@@ -29,7 +29,8 @@ user data, which programs on the VM can read.
 #cloud-config
 runcmd:
   - |
-    curl -fsSL --retry 5 https://use.observer/install.sh -o /tmp/observer-install.sh &&
+    { curl -fsSL --retry 5 https://github.com/useobserver/agent/releases/latest/download/install.sh -o /tmp/observer-install.sh ||
+      curl -fsSL --retry 5 https://use.observer/install.sh -o /tmp/observer-install.sh; } &&
       AGENT_KEY="obs_live_..." sh /tmp/observer-install.sh
     rm -f /tmp/observer-install.sh
 ```

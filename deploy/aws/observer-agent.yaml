@@ -142,15 +142,17 @@ Resources:
         - Key: Name
           Value: observer-agent
       # Runs once, at first boot. The key comes from Secrets Manager, so it is
-      # never in the user data. The install script installs the agent binary
-      # as the observer-agent systemd service.
+      # never in the user data. The install script (from the latest agent
+      # release on GitHub, else use.observer) installs the agent binary as the
+      # observer-agent systemd service.
       UserData:
         "Fn::Base64":
           "Fn::Sub": |
             #!/bin/bash
             set -euo pipefail
             KEY="$(aws secretsmanager get-secret-value --region ${AWS::Region} --secret-id ${AgentKeySecret} --query SecretString --output text)"
-            curl -fsSL --retry 5 https://use.observer/install.sh -o /tmp/observer-install.sh
+            curl -fsSL --retry 5 https://github.com/useobserver/agent/releases/latest/download/install.sh -o /tmp/observer-install.sh ||
+              curl -fsSL --retry 5 https://use.observer/install.sh -o /tmp/observer-install.sh
             AGENT_KEY="$KEY" sh /tmp/observer-install.sh --cloud-url "${CloudServerUrl}"
             rm -f /tmp/observer-install.sh
 

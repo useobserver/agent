@@ -159,7 +159,8 @@ token="$(md instance/service-accounts/default/token | sed -n 's/.*"access_token"
 key="$(curl -fsS --retry 5 -H "Authorization: Bearer $token" \
   "https://secretmanager.googleapis.com/v1/projects/$project/secrets/$secret/versions/latest:access" |
   sed -n 's/.*"data" *: *"\([^"]*\)".*/\1/p' | base64 -d)"
-curl -fsSL --retry 5 https://use.observer/install.sh -o /tmp/observer-install.sh
+curl -fsSL --retry 5 https://github.com/useobserver/agent/releases/latest/download/install.sh -o /tmp/observer-install.sh ||
+  curl -fsSL --retry 5 https://use.observer/install.sh -o /tmp/observer-install.sh
 AGENT_KEY="$key" sh /tmp/observer-install.sh --cloud-url "$cloud_url"
 rm -f /tmp/observer-install.sh
 EOF
