@@ -68,10 +68,14 @@ jobs:
       - name: Build all targets
         run: bun run build:binaries
 
+      # The install script (install.sh at the repo root) rides along, listed in
+      # SHA256SUMS.txt with the binaries: releases/latest/download/install.sh
+      # is what the cloud templates fetch at a VM's first boot.
       - name: Generate checksums
         working-directory: dist
         run: |
-          shasum -a 256 observer-agent-* > SHA256SUMS.txt
+          cp ../install.sh install.sh
+          shasum -a 256 observer-agent-* install.sh > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload build artifacts (workflow_dispatch retention)
@@ -122,6 +126,7 @@ jobs:
           | macOS x64       | `observer-agent-darwin-x64`           |
           | macOS arm64     | `observer-agent-darwin-arm64`         |
           | Windows x64     | `observer-agent-windows-x64.exe`      |
+          | Install script  | `install.sh` (Linux, macOS)           |
 
           Verify with `sha256sum -c SHA256SUMS.txt`.
 
@@ -163,4 +168,5 @@ jobs:
             dist/observer-agent-darwin-x64
             dist/observer-agent-darwin-arm64
             dist/observer-agent-windows-x64.exe
+            dist/install.sh
             dist/SHA256SUMS.txt
