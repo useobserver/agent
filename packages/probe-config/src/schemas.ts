@@ -846,7 +846,14 @@ export type AlertConfig = z.infer<typeof AlertConfigSchema>;
 // feed_url    platform "feed" only: the RSS / Atom URL read.
 // page_id     platform "status_io": the Status.io page id; "statuspal": the
 //             page's Statuspal subdomain; "uptime_kuma": the status page
-//             slug; "cachet": "v2" for a Cachet 2.x API (absent = Cachet 3).
+//             slug; "cachet": "v2" for a Cachet 2.x API (absent = Cachet 3);
+//             "incident_io": "widget" for a page read through incident.io's
+//             public widget API (/api/v1/summary) instead of its proxy (any
+//             other value is ignored, as before: no new refine, so no break).
+// Platforms added 2026-11-30: "hetzner" (the systems and incidents
+// status.hetzner.com embeds in its page), "heroku" (its v4 status API),
+// "datadog" (Datadog Status Pages' config.json) and "oci" (Oracle Cloud's
+// region x service health feed; components are "<region>/<service>").
 // components  what the operator picked (id as the provider publishes it,
 //             name kept for display). Empty = the provider's overall status.
 // regions     platform "gcp" only: locations an incident must touch to count.
@@ -867,6 +874,10 @@ export const THIRD_PARTY_PLATFORMS = Object.freeze([
   "openstatus",
   "cstate",
   "observer",
+  "hetzner",
+  "heroku",
+  "datadog",
+  "oci",
 ] as const);
 export type ThirdPartyPlatform = (typeof THIRD_PARTY_PLATFORMS)[number];
 export const THIRD_PARTY_MAX_COMPONENTS = 50;
@@ -912,6 +923,9 @@ export const ThirdPartyConfigSchema = z
     }
     if (c.platform === "aws" && c.components.length === 0) {
       ctx.addIssue({ code: "custom", path: ["components"], message: "pick at least one AWS service and region" });
+    }
+    if (c.platform === "oci" && c.components.length === 0) {
+      ctx.addIssue({ code: "custom", path: ["components"], message: "pick at least one Oracle Cloud region and service" });
     }
   });
 export type ThirdPartyConfig = z.infer<typeof ThirdPartyConfigSchema>;

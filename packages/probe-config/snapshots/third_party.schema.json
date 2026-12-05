@@ -23,7 +23,11 @@
         "uptime_kuma",
         "openstatus",
         "cstate",
-        "observer"
+        "observer",
+        "hetzner",
+        "heroku",
+        "datadog",
+        "oci"
       ]
     },
     "page_url": {

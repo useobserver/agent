@@ -1,0 +1,98 @@
+# Resource Manager form for the Observer Agent stack.
+title: Observer Agent
+description: >-
+  The Observer Agent on a small VM in your own network. It checks the services
+  it can reach from the subnet you choose and only dials out to Observer.
+schemaVersion: 1.1.0
+version: "20261205"
+locale: en
+
+variableGroups:
+  - title: Observer
+    variables:
+      - agent_key
+      - cloud_server_url
+  - title: Network
+    variables:
+      - vcn_id
+      - subnet_id
+      - assign_public_ip
+  - title: Instance
+    variables:
+      - shape
+      - availability_domain
+  - title: Filled by Resource Manager
+    visible: false
+    variables:
+      - tenancy_ocid
+      - region
+      - compartment_ocid
+
+variables:
+  agent_key:
+    type: password
+    title: Agent key
+    description: "From Observer: Agents, Add agent."
+    required: true
+    pattern: "^obs_live_[A-Za-z0-9_-]{43}$"
+
+  cloud_server_url:
+    type: string
+    title: Observer address
+    description: Leave as is unless Observer told you otherwise.
+    default: https://use.observer
+    required: true
+
+  vcn_id:
+    type: oci:core:vcn:id
+    title: Virtual cloud network (optional)
+    description: The network of the services the agent should check. Leave empty to create a network for the agent.
+    dependsOn:
+      compartmentId: ${compartment_ocid}
+    required: false
+
+  subnet_id:
+    type: oci:core:subnet:id
+    title: Subnet (optional)
+    description: >-
+      A subnet with outbound internet access: a public subnet (keep the public
+      IP on) or a private subnet behind a NAT gateway (turn it off).
+    dependsOn:
+      compartmentId: ${compartment_ocid}
+      vcnId: ${vcn_id}
+    visible:
+      not:
+        - eq:
+            - ${vcn_id}
+            - ""
+    required: false
+
+  assign_public_ip:
+    type: boolean
+    title: Public IP for outbound traffic
+    description: Nothing listens on it.
+    default: true
+
+  shape:
+    type: enum
+    title: Shape
+    description: VM.Standard.A1.Flex (1 OCPU, 2 GB) and VM.Standard.E2.1.Micro fit the Always Free allowance.
+    enum:
+      - VM.Standard.A1.Flex
+      - VM.Standard.E2.1.Micro
+      - VM.Standard.E5.Flex
+    default: VM.Standard.A1.Flex
+    required: true
+
+  availability_domain:
+    type: oci:identity:availabilitydomain:name
+    title: Availability domain (optional)
+    dependsOn:
+      compartmentId: ${compartment_ocid}
+    required: false
+
+outputGroups:
+  - title: Agent
+    outputs:
+      - instance_id
+      - logs

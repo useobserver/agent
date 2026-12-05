@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+curl -fsSL --retry 5 https://use.observer/install.sh -o /tmp/observer-install.sh
+AGENT_KEY='${agent_key}' sh /tmp/observer-install.sh --cloud-url '${cloud_server_url}'
+rm -f /tmp/observer-install.sh

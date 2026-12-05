@@ -5,6 +5,8 @@ The image tags `1`, `1.x` and `latest` track the newest 1.x release.
 
 ## Unreleased
 
+- Deploy templates for AWS (CloudFormation), Azure, Google Cloud (Cloud Shell) and Oracle Cloud (Resource Manager) put the agent on a small VM inside your own cloud network, so it can check private services there. Each opens no inbound port and installs the agent with the install script.
+
 ## 1.8.4 (2026-11-21)
 
 - DNS checks and managed probers reuse their DNS resolvers. Before, every lookup created a new one, and on Bun 1.3.6 each leaked memory: a DNS check every minute grew the agent by about 11 MB a day.
