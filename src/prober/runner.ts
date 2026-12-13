@@ -16,7 +16,7 @@ function refused(reason: string): ProbeResult {
 }
 
 export async function executeProberCheck(check: ProberCheck, deps: ProberDeps): Promise<ProbeResult> {
-  const v = validateOutsideInConfig(check?.source_type, check?.source_config);
+  const v = validateOutsideInConfig(check?.source_type, check?.source_config, { stored: true });
   if (!v.ok) {
     return refused(v.code === "source_type_not_allowed" ? "source_not_allowed_in_prober" : `refused:${v.code}`);
   }

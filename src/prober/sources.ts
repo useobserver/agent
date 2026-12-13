@@ -14,6 +14,8 @@
 import tls from "node:tls";
 import type { ProbeResult } from "../types.ts";
 import {
+  JSON_PATH_SAFE_MS,
+  JSON_PATH_SAFE_WORK,
   OUTSIDE_IN_MAX_BODY_BYTES,
   OUTSIDE_IN_MAX_REDIRECTS,
   checkResolverAddress,
@@ -30,7 +32,7 @@ import tcpSource from "../sources/tcp.ts";
 import dnsSource from "../sources/dns.ts";
 import icmpSource from "../sources/icmp.ts";
 import { classifyNetError } from "../sources/net-errors.ts";
-import { vetHost, type ResolveFn, type Vetted } from "./guard.ts";
+import { isDenied, vetHost, type ResolveFn, type Vetted } from "./guard.ts";
 
 const BODY_PREVIEW_BYTES = 4096;
 const MS_PER_DAY = 86_400_000;
@@ -249,12 +251,19 @@ export async function proberHttp(config: HttpConfig, deps: ProberDeps): Promise<
     }
 
     if (config.json_path) {
+      // A path saved before the plain-path rule may still be a full JSONPath.
+      // It runs here under the work and time budget with scripts off, because
+      // the evaluation is synchronous on this shared process.
       const body = await readCapped(res, OUTSIDE_IN_MAX_BODY_BYTES);
       if (body.truncated) return noData("json_body_too_large", { status: res.status });
       if (config.body_match && !body.text.slice(0, BODY_PREVIEW_BYTES).includes(config.body_match)) {
         return noData("body_mismatch", { status: res.status });
       }
-      const extracted = parseAndExtract(body.text, config.json_path);
+      const extracted = parseAndExtract(body.text, config.json_path, {
+        eval: false,
+        maxWork: JSON_PATH_SAFE_WORK,
+        maxMs: JSON_PATH_SAFE_MS,
+      });
       if (!extracted.ok) return noData(extracted.reason, { status: res.status });
       return { value: extracted.value, timestamp: now(), metadata: { status: res.status, response_time_ms: elapsed } };
     }
@@ -345,6 +354,7 @@ export async function proberDns(config: DnsConfig, deps: ProberDeps): Promise<Pr
   if (config.resolver) {
     const r = checkResolverAddress(config.resolver);
     if (!r.ok) return noData(r.code);
+    if (isDenied(r.ip)) return noData("target_not_public:denied");
     const host = r.ip.includes(":") ? `[${r.ip}]` : r.ip;
     resolver = r.port === 53 && !r.ip.includes(":") ? r.ip : `${host}:${r.port}`;
   } else {

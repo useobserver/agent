@@ -132,3 +132,70 @@ describe("execute — ca_cert_ref without a client certificate", () => {
     delete process.env.OBS_TEST_CA_PEM;
   });
 });
+
+describe("http source: metadata targets", () => {
+  it("refuses cloud metadata addresses and names without opening a socket", async () => {
+    const { execute: run } = await import("../src/sources/http.ts");
+    for (const url of ["http://169.254.169.254/latest/meta-data/", "http://[fd00:ec2::254]/", "http://metadata.google.internal/x", "http://168.63.129.16/"]) {
+      const r = await run({ url, method: "GET" } as Parameters<typeof run>[0]);
+      expect(r.reason).toBe("target_not_allowed");
+    }
+  });
+  it("lets the operator opt in", async () => {
+    const { isMetadataTarget } = await import("../src/sources/http.ts");
+    expect(isMetadataTarget("http://169.254.169.254/")).toBe(true);
+    expect(isMetadataTarget("http://example.com/")).toBe(false);
+    expect(isMetadataTarget("http://10.0.0.5/")).toBe(false);
+  });
+  it("catches other spellings of the same addresses", async () => {
+    const { isMetadataTarget } = await import("../src/sources/http.ts");
+    for (const url of [
+      "http://[::ffff:169.254.169.254]/",
+      "http://[::ffff:a9fe:a9fe]/",
+      "http://[::169.254.169.254]/",
+      "http://[64:ff9b::169.254.169.254]/",
+      "http://[2002:a9fe:a9fe::1]/",
+      "http://[::ffff:168.63.129.16]/",
+      "http://2852039166/",
+      "http://0xa9fea9fe/",
+      "http://0251.0376.0251.0376/",
+      "http://169.254.169.254./",
+      "http://METADATA.GOOGLE.INTERNAL./",
+    ]) {
+      expect(isMetadataTarget(url)).toBe(true);
+    }
+    expect(isMetadataTarget("http://[::ffff:10.0.0.5]/")).toBe(false);
+    expect(isMetadataTarget("http://[2001:4860:4860::8888]/")).toBe(false);
+  });
+  it("refuses a name that resolves to a metadata address, and lets other names through", async () => {
+    const { resolvesToMetadata } = await import("../src/sources/http.ts");
+    expect(await resolvesToMetadata("http://meta.example.com/", async () => [{ address: "93.184.216.34" }, { address: "169.254.169.254" }])).toBe(true);
+    expect(await resolvesToMetadata("http://meta6.example.com/", async () => [{ address: "::ffff:a9fe:a9fe" }])).toBe(true);
+    expect(await resolvesToMetadata("http://ok.example.com/", async () => [{ address: "93.184.216.34" }])).toBe(false);
+    expect(await resolvesToMetadata("http://internal.example.com/", async () => [{ address: "10.0.0.5" }])).toBe(false);
+    expect(await resolvesToMetadata("http://gone.example.com/", async () => { throw new Error("ENOTFOUND"); })).toBe(false);
+  });
+  it("refuses a redirect hop to a mapped metadata address", async () => {
+    const { execute: run } = await import("../src/sources/http.ts");
+    const srv = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(null, { status: 302, headers: { location: "http://[::ffff:a9fe:a9fe]/latest/meta-data/" } }) });
+    try {
+      const r = await run({ url: `http://127.0.0.1:${srv.port}/`, method: "GET" } as Parameters<typeof run>[0]);
+      expect(r.reason).toBe("target_not_allowed");
+    } finally {
+      srv.stop(true);
+    }
+  });
+  it("the opt-in still works", async () => {
+    const { isMetadataTarget } = await import("../src/sources/http.ts");
+    // opt-in is read at run time by execute(); the guard itself stays pure
+    expect(isMetadataTarget("http://[::ffff:169.254.169.254]/")).toBe(true);
+    process.env.OBSERVER_PROBE_ALLOW_METADATA_TARGETS = "true";
+    try {
+      const { execute: run } = await import("../src/sources/http.ts");
+      const r = await run({ url: "http://[::ffff:169.254.169.254]:9/", method: "GET", timeout_ms: 1500 } as Parameters<typeof run>[0]);
+      expect(r.reason).not.toBe("target_not_allowed");
+    } finally {
+      delete process.env.OBSERVER_PROBE_ALLOW_METADATA_TARGETS;
+    }
+  });
+});

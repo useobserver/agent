@@ -14,6 +14,7 @@
 // `asPullSource` adapter; push-mode sources will export a `Source`
 // shape directly when they land.
 
+import { parsedConfigOf } from "./_validate.ts";
 import { asPullSource, type Source, type SourceInstance } from "@observer/protocol";
 import type { AgentEnv, MetricDefinition, ProbeResult, ProbeSource, SourceType } from "../types.ts";
 import prometheus from "./prometheus.ts";
@@ -236,7 +237,7 @@ export async function execute(metricDef: MetricDefinition, env: AgentEnv = {}): 
   // scheduler's recordOutcome surfaces the typed reason; nothing is
   // logged here.
   try {
-    return await source.execute(config, env);
+    return await source.execute(parsedConfigOf(config), env);
   } catch {
     return {
       value: null,

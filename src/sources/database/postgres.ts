@@ -147,9 +147,13 @@ export async function runQuery(
     // and 4.x (typed in 4.x); tests/database-postgres-live checks it still
     // refuses "SELECT 1; COMMIT; ..." on every driver upgrade.
     const extendedProtocol = { simple: false } as const;
-    const queryPromise = sql.begin("read only", (tx) =>
-      tx.unsafe(query, [], extendedProtocol),
-    ) as unknown as Promise<Array<Record<string, unknown>>>;
+    // SET LOCAL pins the limits for this transaction only, so nothing a
+    // previous probe did to the pooled session carries into this one.
+    const limitMs = Math.trunc(statementTimeoutMs);
+    const queryPromise = sql.begin("read only", async (tx) => {
+      await tx.unsafe(`SET LOCAL statement_timeout = ${limitMs}`, [], extendedProtocol);
+      return tx.unsafe(query, [], extendedProtocol);
+    }) as unknown as Promise<Array<Record<string, unknown>>>;
     const timedOut = Symbol("timeout");
     const raced = await Promise.race([
       queryPromise,

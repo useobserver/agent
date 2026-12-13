@@ -8,6 +8,9 @@
 //     coerced numerically; missing / multi-match / non-numeric leaves
 //     surface as no_data with a specific reason code.
 
+import dns from "node:dns";
+import net from "node:net";
+import { classifyIp, parseIPv4, parseIPv6 } from "@observer/probe-config";
 import type { ProbeResult, ProbeSource } from "../types.ts";
 import { HttpConfigSchema, type HttpConfig } from "@observer/probe-config";
 import { validateWithSchema } from "./_validate.ts";
@@ -21,6 +24,89 @@ const BODY_PREVIEW_BYTES = 4096;
 // configuration mistake — extracting a single number out of a 10MB
 // payload defeats the purpose of a thresholded probe.
 const JSON_BODY_MAX_BYTES = 10 * 1024 * 1024;
+
+const METADATA_HOSTNAMES = new Set(["metadata.google.internal", "metadata.goog"]);
+
+/**
+ * A cloud metadata service address (169.254.169.254, ECS, Azure WireServer,
+ * ...) or its well-known name. These answer with short-lived credentials, and
+ * a body or JSON-path match would let a config author read them piece by
+ * piece, so http checks refuse them unless the operator opts in.
+ */
+export function isMetadataTarget(url: string): boolean {
+  let host: string;
+  try {
+    host = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  } catch {
+    return false;
+  }
+  if (METADATA_HOSTNAMES.has(host)) return true;
+  return isMetadataAddress(host);
+}
+
+/**
+ * True when an IP literal is a metadata address, in any spelling: the plain
+ * IPv4 form, an IPv6 form that embeds an IPv4 address (IPv4-mapped,
+ * IPv4-compatible, NAT64, 6to4), or the IPv6 metadata addresses. URL parsing
+ * has already normalised decimal, hex and octal IPv4 spellings.
+ */
+export function isMetadataAddress(ip: string): boolean {
+  const c = classifyIp(ip);
+  if (c.blocked && c.reason === "cloud_metadata") return true;
+  const b = parseIPv6(ip);
+  if (!b) return false;
+  const zero = (from: number, to: number) => b.slice(from, to).every((x) => x === 0);
+  let embedded: number[] | null = null;
+  if (zero(0, 12)) embedded = b.slice(12, 16); // ::a.b.c.d compatible
+  else if (zero(0, 10) && b[10] === 0xff && b[11] === 0xff) embedded = b.slice(12, 16); // ::ffff:a.b.c.d
+  else if (zero(0, 8) && b[8] === 0xff && b[9] === 0xff && zero(10, 12)) embedded = b.slice(12, 16); // ::ffff:0:a.b.c.d
+  else if (b[0] === 0x00 && b[1] === 0x64 && b[2] === 0xff && b[3] === 0x9b && zero(4, 12)) embedded = b.slice(12, 16); // 64:ff9b::/96
+  else if (b[0] === 0x20 && b[1] === 0x02) embedded = b.slice(2, 6); // 2002:aabb:ccdd::/16
+  if (!embedded || !parseIPv4(embedded.join("."))) return false;
+  const v4 = classifyIp(embedded.join("."));
+  return v4.blocked && v4.reason === "cloud_metadata";
+}
+
+type LookupAll = (hostname: string) => Promise<Array<{ address: string }>>;
+
+const defaultLookupAll: LookupAll = (hostname) => dns.promises.lookup(hostname, { all: true, verbatim: true });
+const METADATA_LOOKUP_TIMEOUT_MS = 2_000;
+
+/**
+ * isMetadataTarget, plus: a host name that resolves to a metadata address is
+ * refused too. A name that does not resolve (or resolves too slowly) is left
+ * to the request itself to fail, so the existing no_data reasons stay as they
+ * were. The name is resolved again by the connection; a name that answers
+ * differently the second time is not covered.
+ */
+export async function resolvesToMetadata(url: string, lookup: LookupAll = defaultLookupAll): Promise<boolean> {
+  if (isMetadataTarget(url)) return true;
+  let host: string;
+  try {
+    host = new URL(url).hostname.replace(/^\[|\]$/g, "");
+  } catch {
+    return false;
+  }
+  if (!host || net.isIP(host) !== 0) return false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const answers = await Promise.race([
+      lookup(host),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("lookup timeout")), METADATA_LOOKUP_TIMEOUT_MS);
+      }),
+    ]);
+    return answers.some((a) => isMetadataAddress(a.address));
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function metadataTargetsAllowed(): boolean {
+  return process.env.OBSERVER_PROBE_ALLOW_METADATA_TARGETS === "true";
+}
 
 export function validateConfig(config: unknown): null | string {
   return validateWithSchema(HttpConfigSchema, config);
@@ -46,6 +132,10 @@ export async function execute(config: HttpConfig): Promise<ProbeResult> {
     }
   } catch {
     return { value: null, timestamp: ts(), status_hint: "no_data", reason: "invalid_url", metadata: {} };
+  }
+
+  if (!metadataTargetsAllowed() && (await resolvesToMetadata(config.url))) {
+    return { value: null, timestamp: ts(), status_hint: "no_data", reason: "target_not_allowed", metadata: {} };
   }
 
   // Secret headers. header_refs names env vars on this host; their values
@@ -158,6 +248,10 @@ export async function execute(config: HttpConfig): Promise<ProbeResult> {
         /* ignore */
       }
       const next = new URL(loc, currentUrl);
+      if (!metadataTargetsAllowed() && (await resolvesToMetadata(next.toString()))) {
+        // A redirect into a metadata service is refused like a direct target.
+        return { value: null, timestamp: ts(), status_hint: "no_data", reason: "target_not_allowed", metadata: {} };
+      }
       if (next.origin !== origin0) reqHeaders = {}; // strip headers cross-origin
       currentUrl = next.toString();
     }

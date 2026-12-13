@@ -8,7 +8,7 @@
 // Never logs or returns the value in an error; failures are a typed
 // `failure` the caller maps to its own reason code.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { readProbeRef } from "./_ref-policy.ts";
 
 export type SecretValueFailure =
@@ -21,7 +21,16 @@ export type SecretValueResult =
 
 export type ReadFileText = (path: string) => string;
 
-const readUtf8: ReadFileText = (path) => readFileSync(path, "utf8");
+/** Largest secret file read; certs, keys and service-account JSON are a few KB. */
+export const SECRET_FILE_MAX_BYTES = 1024 * 1024;
+
+// A ref value that names a huge file or a device/FIFO must not block or fill
+// the agent: only a regular file of sane size is read.
+const readUtf8: ReadFileText = (path) => {
+  const st = statSync(path);
+  if (!st.isFile() || st.size > SECRET_FILE_MAX_BYTES) throw new Error("not a readable secret file");
+  return readFileSync(path, "utf8");
+};
 
 /**
  * Resolve `refName` from `env`. When `isContent(raw)` the raw value is the

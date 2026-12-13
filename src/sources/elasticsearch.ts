@@ -9,6 +9,7 @@
 // (env-var-reference pattern): the cloud stores only the env-var NAME; the token /
 // password / API key never leaves the agent or appears in metadata.
 
+import { BodyTooLargeError, readCappedJson, readCappedText } from "./_capped-body.ts";
 import type { AgentEnv, ProbeResult, ProbeSource } from "../types.ts";
 import { EsConfigSchema, type EsConfig } from "@observer/probe-config";
 import { validateWithSchema } from "./_validate.ts";
@@ -154,7 +155,7 @@ export async function execute(config: EsConfig, _env: AgentEnv = {}): Promise<Pr
     if (!res.ok) {
       let detail = "";
       try {
-        detail = esErrorText(await res.text());
+        detail = esErrorText(await readCappedText(res));
       } catch {
         /* body unreadable */
       }
@@ -167,7 +168,7 @@ export async function execute(config: EsConfig, _env: AgentEnv = {}): Promise<Pr
       };
     }
 
-    const data = (await res.json()) as { aggregations?: Record<string, unknown> };
+    const data = (await readCappedJson(res)) as { aggregations?: Record<string, unknown> };
     const aggs = data?.aggregations;
     const meta = { base_url: config.base_url, index: config.index, agg_name: config.agg_name };
     if (!aggs || typeof aggs !== "object" || !(config.agg_name in aggs)) {
@@ -186,6 +187,9 @@ export async function execute(config: EsConfig, _env: AgentEnv = {}): Promise<Pr
     }
     return { value: extracted.value, timestamp: ts(), metadata: meta };
   } catch (error) {
+    if (error instanceof BodyTooLargeError) {
+      return { value: null, timestamp: ts(), status_hint: "no_data", reason: "json_body_too_large" };
+    }
     return {
       value: null,
       timestamp: ts(),

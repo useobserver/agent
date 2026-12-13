@@ -71,6 +71,8 @@ const RUNNERS: Record<string, Runner> = {
 };
 
 
+const DEFAULT_STATEMENT_TIMEOUT_MS = 5_000;
+
 export async function execute(config: DatabaseConfig): Promise<ProbeResult> {
   const ts = (): string => new Date().toISOString();
 
@@ -110,7 +112,7 @@ export async function execute(config: DatabaseConfig): Promise<ProbeResult> {
     };
   }
 
-  const result = await runner(dsn, config.query, config.statement_timeout_ms);
+  const result = await runner(dsn, config.query, config.statement_timeout_ms ?? DEFAULT_STATEMENT_TIMEOUT_MS);
 
   if (!result.ok) {
     return {

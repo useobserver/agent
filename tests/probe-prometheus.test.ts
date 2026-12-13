@@ -104,3 +104,81 @@ describe("prometheus source — result shape", () => {
     );
   });
 });
+
+describe("prometheus source — credentials and redirects", () => {
+  it("does not forward credentials on a redirect", async () => {
+    const seen: Array<string | null> = [];
+    const other = Bun.serve({
+      port: 0,
+      fetch: (req) => {
+        seen.push(req.headers.get("authorization"));
+        return Response.json({ status: "success", data: { resultType: "vector", result: [] } });
+      },
+    });
+    const op = Bun.serve({
+      port: 0,
+      fetch: () => new Response(null, { status: 302, headers: { location: `http://127.0.0.1:${other.port}/api/v1/query` } }),
+    });
+    try {
+      const url = `http://127.0.0.1:${op.port}`;
+      const r = await execute({ query: "up" } as Parameters<typeof execute>[0], {
+        prometheusUrl: url,
+        prometheusBearerToken: "secret",
+      });
+      expect(r.status_hint).toBe("no_data");
+      expect(seen).toEqual([]);
+    } finally {
+      op.stop(true);
+      other.stop(true);
+    }
+  });
+
+  it("follows a redirect that stays on the operator's origin, with the credentials", async () => {
+    const seen: Array<string | null> = [];
+    const op = Bun.serve({
+      port: 0,
+      fetch: (req) => {
+        const u = new URL(req.url);
+        if (u.pathname === "/api/v1/query") return new Response(null, { status: 308, headers: { location: "/api/v1/query/" } });
+        seen.push(req.headers.get("authorization"));
+        return Response.json({ status: "success", data: { resultType: "vector", result: [{ metric: {}, value: [1, "7"] }] } });
+      },
+    });
+    try {
+      const r = await execute({ query: "up" } as Parameters<typeof execute>[0], {
+        prometheusUrl: `http://127.0.0.1:${op.port}`,
+        prometheusBearerToken: "secret",
+      });
+      expect(r.status_hint).toBeUndefined();
+      expect(r.value).toBe(7);
+      expect(seen).toEqual(["Bearer secret"]);
+    } finally {
+      op.stop(true);
+    }
+  });
+
+  it("sends no credentials outside the operator URL's path prefix", async () => {
+    const seen: Array<string | null> = [];
+    const s = Bun.serve({
+      port: 0,
+      fetch: (req) => {
+        seen.push(req.headers.get("authorization"));
+        return Response.json({ status: "success", data: { resultType: "vector", result: [] } });
+      },
+    });
+    try {
+      const base = `http://127.0.0.1:${s.port}`;
+      await execute({ query: "up", prometheus_url: `${base}/other` } as Parameters<typeof execute>[0], {
+        prometheusUrl: `${base}/mine`,
+        prometheusBearerToken: "secret",
+      });
+      await execute({ query: "up", prometheus_url: `${base}/mine` } as Parameters<typeof execute>[0], {
+        prometheusUrl: `${base}/mine`,
+        prometheusBearerToken: "secret",
+      });
+      expect(seen).toEqual([null, "Bearer secret"]);
+    } finally {
+      s.stop(true);
+    }
+  });
+});

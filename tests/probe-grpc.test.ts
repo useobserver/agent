@@ -1,3 +1,4 @@
+import { createServer } from "node:net";
 // gRPC health-check probe tests.
 //
 // Real @grpc/grpc-js Health servers on ephemeral ports — no mocking.
@@ -261,8 +262,15 @@ describe("execute — failures never throw", () => {
 // Audit 2026-11-10.
 import { classifyGrpcError } from "../src/sources/grpc.ts";
 
+// Some CI hosts and containers have no IPv6 loopback; the test needs one.
+const hasIpv6Loopback = await new Promise<boolean>((resolve) => {
+  const probe = createServer();
+  probe.once("error", () => resolve(false));
+  probe.listen({ host: "::1", port: 0 }, () => probe.close(() => resolve(true)));
+});
+
 describe("audit fixes", () => {
-  it("reaches a server on an IPv6 literal host", async () => {
+  it.skipIf(!hasIpv6Loopback)("reaches a server on an IPv6 literal host", async () => {
     const port = await new Promise<number>((resolve, reject) => {
       const server = new grpc.Server();
       server.addService(SERVICE_DEF, { check: (_c: unknown, cb: grpc.sendUnaryData<{ status: number }>) => cb(null, { status: 1 }) });

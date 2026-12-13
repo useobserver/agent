@@ -82,6 +82,43 @@ function getClient(dsn: string, statementTimeoutMs: number): Redis {
   return client;
 }
 
+/**
+ * With lazyConnect and no offline queue, ioredis rejects a command issued
+ * before the stream is writable. Wait (bounded) until the client is ready.
+ */
+async function ensureReady(client: Redis, timeoutMs: number): Promise<void> {
+  if (client.status === "ready") return;
+  if (client.status === "wait") {
+    await withTimeout(client.connect(), timeoutMs);
+    return;
+  }
+  if (client.status === "connecting" || client.status === "connect" || client.status === "reconnecting") {
+    await withTimeout(
+      new Promise<void>((resolve, reject) => {
+        const done = (err?: Error) => {
+          client.off("ready", onReady);
+          client.off("close", onClose);
+          if (err) reject(err);
+          else resolve();
+        };
+        const onReady = () => done();
+        const onClose = () => done(Object.assign(new Error("closed"), { code: "ECONNREFUSED" }));
+        client.once("ready", onReady);
+        client.once("close", onClose);
+      }),
+      timeoutMs,
+    );
+  }
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error("connect timeout"), { code: "ETIMEDOUT" })), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
+
 function coerceNumeric(raw: unknown): RedisQueryResult | RedisQueryFailure {
   if (raw === null || raw === undefined) {
     return { ok: false, reason: "db_null_value" };
@@ -143,6 +180,13 @@ export async function runQuery(
     // Use ioredis's generic `call` so the command argument list is
     // passed through verbatim. `client.call` accepts the command as
     // the first arg and the remaining args as the command's args.
+    try {
+      await ensureReady(client, Math.min(statementTimeoutMs, 5_000));
+    } catch (err) {
+      const c = classifyRedisError(err);
+      // A connect that failed for no more specific reason is a connection failure.
+      return c.reason === "db_error" ? { ok: false, reason: "db_connection_failed" } : c;
+    }
     const raw = await client.call(check.command, ...(check.args ?? []));
     return coerceNumeric(raw);
   } catch (err) {

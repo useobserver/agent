@@ -145,7 +145,10 @@ export function createOtlpReceiver(opts: OtlpReceiverOptions): OtlpReceiverHandl
   })();
 
   function streamKey(name: string, attrs: OtlpAttributes): string {
-    return `${name}\x1f${attributesFingerprint(attrs)}`;
+    // Keyed on a hash so the Map holds a fixed-size key however large the
+    // attributes are.
+    const fp = crypto.createHash("sha256").update(attributesFingerprint(attrs)).digest("base64url");
+    return `${name.slice(0, 256)}\x1f${fp}`;
   }
 
   function ingest(dp: OtlpDataPoint): void {
@@ -198,6 +201,21 @@ export function createOtlpReceiver(opts: OtlpReceiverOptions): OtlpReceiverHandl
       }
     }
     const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+    if (!opts.bearerToken) {
+      // No token on loopback: a web page in a browser on this machine could
+      // otherwise POST here. Browsers always send Origin on a cross-site
+      // POST, and a page can only send "simple" content types without a
+      // preflight (which this listener never answers). Real OTLP senders
+      // send neither Origin nor those types.
+      if (req.headers.get("origin") !== null) {
+        requestsRejectedPayload += 1;
+        return new Response("forbidden: cross-origin request", { status: 403 });
+      }
+      if (/^(text\/plain|multipart\/form-data|application\/x-www-form-urlencoded)/.test(ct)) {
+        requestsRejectedPayload += 1;
+        return new Response("unsupported content-type; use application/json", { status: 415 });
+      }
+    }
     // protobuf binary is out of scope for v1; document and refuse so
     // the operator gets a clear error instead of a silent drop.
     if (ct.includes("application/x-protobuf")) {
@@ -245,7 +263,12 @@ export function createOtlpReceiver(opts: OtlpReceiverOptions): OtlpReceiverHandl
       requestsRejectedPayload += 1;
       return new Response(`content-encoding ${encoding} not supported; use gzip or none`, { status: 415 });
     }
-    const decoded = decodeOtlpHttpJson(body);
+    let decoded: ReturnType<typeof decodeOtlpHttpJson>;
+    try {
+      decoded = decodeOtlpHttpJson(body);
+    } catch {
+      decoded = { ok: false, reason: "otlp_malformed_payload" };
+    }
     if (!decoded.ok) {
       requestsRejectedPayload += 1;
       return new Response(`bad request: ${decoded.reason}`, { status: 400 });
@@ -270,6 +293,9 @@ export function createOtlpReceiver(opts: OtlpReceiverOptions): OtlpReceiverHandl
         hostname: addr.host,
         port: addr.port,
         fetch: handleRequest,
+        // No development error page (stack traces, paths) for a failed request.
+        development: false,
+        error: () => new Response("internal error", { status: 500 }),
         // Server-layer bound on request buffering. Before this, a
         // chunked body with no Content-Length was fully buffered by
         // req.text() before the in-handler byte check ran — unbounded

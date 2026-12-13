@@ -1,7 +1,13 @@
 // @observer/probe-config — public API.
 
 export { PROBE_TYPES, type ProbeType } from "./probe-types";
-export { RESERVED_AGENT_SECRET_REFS, isReservedAgentSecretRef, configRefNames } from "./reserved-refs";
+export {
+  RESERVED_AGENT_SECRET_REFS,
+  isReservedAgentSecretRef,
+  configRefNames,
+  AGENT_OWNED_CREDENTIAL_REFS,
+  isAgentOwnedCredentialRef,
+} from "./reserved-refs";
 
 export {
   PROBE_VALUE_UNITS,
@@ -108,7 +114,10 @@ export {
 export {
   extractByJsonPath,
   parseAndExtract,
+  JSON_PATH_SAFE_WORK,
+  JSON_PATH_SAFE_MS,
   type ExtractError,
+  type ExtractOptions,
   type ExtractResult,
   type ExtractFailure,
 } from "./json-path";
@@ -136,7 +145,9 @@ export {
   OUTSIDE_IN_MAX_BODY_BYTES,
   OUTSIDE_IN_MAX_REDIRECTS,
   OUTSIDE_IN_MAX_LOCATIONS,
+  OUTSIDE_IN_JSON_PATH_MAX_STEPS,
   isOutsideInSourceType,
+  isSimpleJsonPath,
   isForbiddenProberHeader,
   parseIPv4,
   parseIPv6,

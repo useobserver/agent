@@ -13,6 +13,7 @@
 //   CLOUD_SERVER_URL         default https://use.observer (https only)
 //   PROBER_LOCATION          optional; refuse to run if the cloud disagrees
 //   PROBER_DNS_SERVERS       default 1.1.1.1,8.8.8.8 (public IPs only)
+//   PROBER_DENY_CIDRS        optional, comma-separated IPs/CIDRs never probed (Observer's own hosts)
 //   PROBER_ICMP              off | on | auto (default off; auto = try one loopback ping)
 //   PROBER_CONCURRENCY       default 32
 //   PROBER_REFRESH_SECONDS   default 30

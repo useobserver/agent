@@ -222,7 +222,7 @@ launchd_plist() {
     <key>AGENT_KEY</key>
     <string>$1</string>
     <key>CLOUD_SERVER_URL</key>
-    <string>$(xml_escape "$cloud_url")</string>
+    <string>$(xml_escape "$cloud_url")</string>${extra_env:-}
   </dict>
   <key>WorkingDirectory</key>
   <string>$work_dir</string>
@@ -314,6 +314,30 @@ read_key() {
   esac
 }
 
+# The EnvironmentVariables a plist on stdin sets besides AGENT_KEY and
+# CLOUD_SERVER_URL (probe secrets added by hand or with PlistBuddy), as plist
+# lines that each start on a new line, values kept escaped as they are. A
+# rewrite with a new key puts them back instead of dropping them.
+plist_extra_env() {
+  awk '
+    /<key>EnvironmentVariables<\/key>/ { want = 1; next }
+    want && !inside && /<dict>/ { inside = 1; sub(/.*<dict>/, "") }
+    inside {
+      buf = buf $0
+      if (buf ~ /<\/dict>/) { sub(/<\/dict>.*/, "", buf); inside = 0; want = 0 }
+    }
+    END {
+      while (match(buf, /<key>[^<]*<\/key>[ \t]*<string>[^<]*<\/string>/)) {
+        pair = substr(buf, RSTART, RLENGTH)
+        buf = substr(buf, RSTART + RLENGTH)
+        k = pair; sub(/^<key>/, "", k); sub(/<\/key>.*/, "", k)
+        v = pair; sub(/.*<string>/, "", v); sub(/<\/string>$/, "", v)
+        if (k == "AGENT_KEY" || k == "CLOUD_SERVER_URL") continue
+        printf "\n    <key>%s</key>\n    <string>%s</string>", k, v
+      }
+    }'
+}
+
 # Write stdin to a root-owned file with this mode (tmp file, then rename).
 write_root_file() {
   _dest="$1"
@@ -395,6 +419,8 @@ case "$mode" in
   launchd)
     if [ -f "$plist" ]; then upgrade=1; fi
     if [ -n "${AGENT_KEY:-}" ] || [ ! -f "$plist" ]; then need_key=1; fi
+    # A rewrite keeps every other variable the plist sets.
+    if [ -f "$plist" ]; then extra_env="$(plist_extra_env <"$plist")"; fi
     ;;
 esac
 if [ "$need_key" = "1" ]; then

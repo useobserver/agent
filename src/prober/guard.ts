@@ -13,7 +13,7 @@
 // search-domain expansion, no cluster DNS.
 
 import dnsModule from "node:dns";
-import { checkTargetHost, classifyIp } from "@observer/probe-config";
+import { checkTargetHost, classifyIp, parseIPv4, parseIPv6 } from "@observer/probe-config";
 import { withDeadline } from "../deadline.ts";
 
 export const DEFAULT_PROBER_DNS_SERVERS = ["1.1.1.1", "8.8.8.8"];
@@ -38,6 +38,56 @@ export function parseDnsServers(raw: string | undefined): string[] {
     out.push(s);
   }
   return out.length > 0 ? out : [...DEFAULT_PROBER_DNS_SERVERS];
+}
+
+// Operator deny list (PROBER_DENY_CIDRS): addresses that are public but must
+// never be probed from here, such as Observer's own hosts. Entries are an IPv4
+// or IPv6 address, optionally with a /prefix.
+export interface DenyEntry {
+  bytes: number[];
+  bits: number;
+}
+
+/** Parse PROBER_DENY_CIDRS ("203.0.113.10/32,2001:db8::/32"). A bad entry is an error. */
+export function parseDenyCidrs(raw: string | undefined): DenyEntry[] {
+  const out: DenyEntry[] = [];
+  if (!raw) return out;
+  for (const part of raw.split(",")) {
+    const s = part.trim();
+    if (!s) continue;
+    const [addr, len, extra] = s.split("/");
+    const bytes = addr!.includes(":") ? parseIPv6(addr!) : parseIPv4(addr!);
+    if (!bytes || extra !== undefined) throw new Error(`PROBER_DENY_CIDRS entry ${s} is not an IP address or CIDR`);
+    const max = bytes.length * 8;
+    const bits = len === undefined ? max : Number(len);
+    if (!Number.isInteger(bits) || bits < 0 || bits > max || (len !== undefined && !/^\d+$/.test(len))) {
+      throw new Error(`PROBER_DENY_CIDRS entry ${s} has an invalid prefix length`);
+    }
+    out.push({ bytes, bits });
+  }
+  return out;
+}
+
+let denyList: DenyEntry[] = [];
+
+/** Install the deny list the guard applies to every vetted address. */
+export function setProberDenyList(list: DenyEntry[]): void {
+  denyList = list;
+}
+
+/** True when the operator's deny list covers this address. */
+export function isDenied(ip: string): boolean {
+  if (denyList.length === 0) return false;
+  const bytes = ip.includes(":") ? parseIPv6(ip) : parseIPv4(ip);
+  if (!bytes) return false;
+  return denyList.some((e) => {
+    if (e.bytes.length !== bytes.length) return false;
+    for (let b = 0; b < e.bits; b++) {
+      const mask = 0x80 >> b % 8;
+      if ((e.bytes[b >> 3]! & mask) !== (bytes[b >> 3]! & mask)) return false;
+    }
+    return true;
+  });
 }
 
 // c-ares gives up after tries × timeout; the deadline is the backstop for a
@@ -84,7 +134,10 @@ export function createResolver(servers: string[]): ResolveFn {
 export async function vetHost(host: string, resolve: ResolveFn): Promise<Vetted | VetFailure> {
   const h = checkTargetHost(host);
   if (!h.ok) return { ok: false, reason: h.reason ? `target_not_public:${h.reason}` : h.code };
-  if (h.kind === "ip") return { ok: true, hostname: h.ip, ip: h.ip, family: h.family };
+  if (h.kind === "ip") {
+    if (isDenied(h.ip)) return { ok: false, reason: "target_not_public:denied" };
+    return { ok: true, hostname: h.ip, ip: h.ip, family: h.family };
+  }
 
   let answers: { v4: string[]; v6: string[] };
   try {
@@ -97,6 +150,7 @@ export async function vetHost(host: string, resolve: ResolveFn): Promise<Vetted 
   for (const ip of all) {
     const c = classifyIp(ip);
     if (c.blocked) return { ok: false, reason: `target_not_public:${c.reason}` };
+    if (isDenied(ip)) return { ok: false, reason: "target_not_public:denied" };
   }
   if (answers.v4.length > 0) return { ok: true, hostname: h.name, ip: answers.v4[0], family: 4 };
   const v6 = classifyIp(answers.v6[0]);

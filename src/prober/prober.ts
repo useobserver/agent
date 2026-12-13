@@ -28,7 +28,7 @@ import {
 } from "@observer/protocol";
 import { DeadlineError, withDeadline } from "../deadline.ts";
 import icmpSource from "../sources/icmp.ts";
-import { createResolver, parseDnsServers } from "./guard.ts";
+import { createResolver, parseDenyCidrs, parseDnsServers, setProberDenyList } from "./guard.ts";
 import { runProberCheck } from "./runner.ts";
 import { BOT_CHALLENGE_REASON, proberHttp, type ProberDeps } from "./sources.ts";
 import type { ProbeResult } from "../types.ts";
@@ -70,6 +70,11 @@ export function loadProberConfig(
   let dnsServers: string[];
   try {
     dnsServers = parseDnsServers(env.PROBER_DNS_SERVERS);
+  } catch (e) {
+    return { ok: false, error: (e as Error).message };
+  }
+  try {
+    setProberDenyList(parseDenyCidrs(env.PROBER_DENY_CIDRS));
   } catch (e) {
     return { ok: false, error: (e as Error).message };
   }

@@ -90,14 +90,23 @@ export const AGENT_ENV: readonly AgentEnvVar[] = Object.freeze([
   v("OBSERVER_OTLP_MAX_BODY_BYTES", "16777216", "agent"),
   // Probe secret refs: comma-separated env var names (trailing * = prefix) a
   // metric config may name in header_refs / token_ref / connection_string_ref
-  // etc. Unset = any name except the agent's own secrets.
+  // etc. Unset = OBSERVER_-prefixed names, plus (deprecated, with a warning)
+  // any other name except the agent's own secrets and credential settings.
   v("OBSERVER_PROBE_SECRET_REFS", null, "agent", { since: "1.8.0" }),
+  // "true": with no OBSERVER_PROBE_SECRET_REFS, only OBSERVER_-prefixed names
+  // resolve (the coming default; docs/plans/deprecations.md).
+  v("OBSERVER_PROBE_REFS_PREFIX_ONLY", "false", "agent", { since: "1.9.0" }),
+  // http checks refuse cloud metadata service addresses (169.254.169.254 and
+  // friends) unless this is true.
+  v("OBSERVER_PROBE_ALLOW_METADATA_TARGETS", "false", "agent", { since: "1.9.0" }),
 
   // Managed prober mode (src/prober/main.ts)
   v("OBSERVER_PROBER_KEY", null, "prober", { required: true, secret: true, since: "1.7.0" }),
   v("PROBER_ALLOW_INSECURE_CLOUD", "false", "prober", { since: "1.7.0" }),
   v("PROBER_LOCATION", null, "prober", { since: "1.7.0" }),
   v("PROBER_DNS_SERVERS", "1.1.1.1,8.8.8.8", "prober", { since: "1.7.0" }),
+  // Comma-separated IPs or CIDRs the prober refuses even though they are public.
+  v("PROBER_DENY_CIDRS", null, "prober", { since: "1.9.0" }),
   v("PROBER_ICMP", "off", "prober", { since: "1.7.0" }),
   v("PROBER_CONCURRENCY", "32", "prober", { since: "1.7.0" }),
   v("PROBER_REFRESH_SECONDS", "30", "prober", { since: "1.7.0" }),
@@ -160,9 +169,11 @@ export function agentEnvVar(name: string): AgentEnvVar | undefined {
 // same config chooses, so without this any principal who can write a metric
 // could read the agent's own credentials (AGENT_KEY etc.). Derived from this
 // list (secret vars owned by the agent or the prober, plus aliases) so a new
-// agent secret is covered automatically. Runtime/SDK secrets such as
-// AWS_SECRET_ACCESS_KEY stay nameable: customers legitimately use them as
-// probe credentials.
+// agent secret is covered automatically. The cloud mirrors this list
+// (packages/probe-config reserved-refs.ts) and refuses it at save time. The
+// agent also refuses, at run time only, the credential-bearing settings it
+// owns (Prometheus URL and tenant, proxies, AWS runtime keys) unless an
+// operator lists them: apps/agent src/sources/_ref-policy.ts.
 export function isAgentInternalSecretEnv(name: string): boolean {
   if (typeof name !== "string" || name.length === 0) return false;
   const e = agentEnvVar(name);

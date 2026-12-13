@@ -97,22 +97,37 @@ interface AnyValue {
   arrayValue?: { values?: AnyValue[] };
 }
 
+// Attribute limits. Streams are keyed on their attributes, so these bound the
+// memory one request can pin. Over-limit input is dropped or truncated, never
+// rejected, so a chatty sender keeps working.
+const MAX_ATTRS_PER_LAYER = 64;
+const MAX_ATTR_KEY_LEN = 128;
+const MAX_ATTR_VALUE_LEN = 1024;
+const MAX_ARRAY_ATTR_ITEMS = 64;
+/** Data points taken from one request; the rest are ignored. */
+export const MAX_DATA_POINTS_PER_REQUEST = 50_000;
+/** How far ahead of the agent clock a data point may be dated (clock skew). */
+const MAX_FUTURE_SKEW_MS = 5 * 60 * 1000;
+
 function stringifyAttrValue(v: AnyValue | undefined): string {
   if (!v) return "";
   if (typeof v.stringValue === "string") return v.stringValue;
   if (typeof v.boolValue === "boolean") return v.boolValue ? "true" : "false";
   if (v.intValue !== undefined) return String(v.intValue);
   if (typeof v.doubleValue === "number") return String(v.doubleValue);
-  if (v.arrayValue?.values) return v.arrayValue.values.map(stringifyAttrValue).join(",");
+  if (Array.isArray(v.arrayValue?.values)) return v.arrayValue.values.slice(0, MAX_ARRAY_ATTR_ITEMS).map(stringifyAttrValue).join(",");
   return "";
 }
 
 function readAttributes(attrs?: Array<{ key?: string; value?: AnyValue }>): OtlpAttributes {
   const out: OtlpAttributes = {};
   if (!Array.isArray(attrs)) return out;
+  let n = 0;
   for (const a of attrs) {
     if (typeof a?.key !== "string" || !a.key) continue;
-    out[a.key] = stringifyAttrValue(a.value);
+    if (n >= MAX_ATTRS_PER_LAYER) break;
+    n += 1;
+    out[a.key.slice(0, MAX_ATTR_KEY_LEN)] = stringifyAttrValue(a.value).slice(0, MAX_ATTR_VALUE_LEN);
   }
   return out;
 }
@@ -126,14 +141,30 @@ function readTimeMs(rawNano: unknown): number {
   if (typeof rawNano === "string" && rawNano.length > 0) {
     // Strip trailing 6 digits cheaply via BigInt division for precision,
     // fall back to Number on parse failure.
+    // A real nanosecond timestamp has at most 19 digits; anything longer is
+    // not worth a BigInt parse and falls through to the clock.
+    if (rawNano.length > 24) return Date.now();
     try {
-      return Number(BigInt(rawNano) / 1_000_000n);
+      const ms = Number(BigInt(rawNano) / 1_000_000n);
+      return Number.isFinite(ms) ? ms : Date.now();
     } catch {
       const n = Number(rawNano);
       if (Number.isFinite(n)) return Math.round(n / 1e6);
     }
   }
   return Date.now();
+}
+
+/**
+ * Timestamp of a data point. A point dated beyond a small skew ahead of the
+ * agent clock (or out of the Date range) is stamped with the agent clock:
+ * otherwise one such point would outrank every later real point of its stream.
+ */
+function readPointTimeMs(rawNano: unknown): number {
+  const now = Date.now();
+  const t = readTimeMs(rawNano);
+  if (!Number.isFinite(t) || Math.abs(t) > 8.64e15 || t > now + MAX_FUTURE_SKEW_MS) return now;
+  return t;
 }
 
 function readNumericValue(dp: Record<string, unknown>): number | undefined {
@@ -191,6 +222,7 @@ export function decodeOtlpHttpJson(body: string): DecodeResult | DecodeFailure {
         const name = (m as { name?: unknown }).name;
         if (typeof name !== "string" || !name) continue;
         for (const dp of extractDataPoints(m, name, { ...resourceAttrs, ...scopeAttrs })) {
+          if (out.length >= MAX_DATA_POINTS_PER_REQUEST) return { ok: true, data_points: out };
           out.push(dp);
         }
       }
@@ -204,49 +236,55 @@ function extractDataPoints(
   name: string,
   outerAttrs: OtlpAttributes,
 ): OtlpDataPoint[] {
-  const gauge = metric.gauge as { dataPoints?: Array<Record<string, unknown>> } | undefined;
-  const sum = metric.sum as { dataPoints?: Array<Record<string, unknown>> } | undefined;
-  const hist = metric.histogram as { dataPoints?: Array<Record<string, unknown>>; aggregationTemporality?: unknown } | undefined;
-  const expHist = metric.exponentialHistogram as
-    | { dataPoints?: Array<Record<string, unknown>>; aggregationTemporality?: unknown }
-    | undefined;
+  type Section = { dataPoints?: Array<Record<string, unknown>>; aggregationTemporality?: unknown };
+  const section = (v: unknown): Section | undefined => (v && typeof v === "object" ? (v as Section) : undefined);
+  // Only well-formed data points: a wrong-typed field skips the item instead
+  // of throwing out of the decoder.
+  const points = (s: Section | undefined): Array<Record<string, unknown>> =>
+    Array.isArray(s?.dataPoints)
+      ? s.dataPoints.filter((d): d is Record<string, unknown> => !!d && typeof d === "object" && !Array.isArray(d))
+      : [];
+  const gauge = section(metric.gauge);
+  const sum = section(metric.sum);
+  const hist = section(metric.histogram);
+  const expHist = section(metric.exponentialHistogram);
 
   const out: OtlpDataPoint[] = [];
 
-  for (const dp of gauge?.dataPoints ?? []) {
+  for (const dp of points(gauge)) {
     const v = readNumericValue(dp);
     if (v === undefined) continue;
     out.push({
       metric_name: name,
       attributes: { ...outerAttrs, ...readAttributes(dp.attributes as Array<{ key?: string; value?: AnyValue }>) },
-      time_ms: readTimeMs(dp.timeUnixNano),
+      time_ms: readPointTimeMs(dp.timeUnixNano),
       kind: "gauge",
       value: v,
     });
   }
 
-  for (const dp of sum?.dataPoints ?? []) {
+  for (const dp of points(sum)) {
     const v = readNumericValue(dp);
     if (v === undefined) continue;
     out.push({
       metric_name: name,
       attributes: { ...outerAttrs, ...readAttributes(dp.attributes as Array<{ key?: string; value?: AnyValue }>) },
-      time_ms: readTimeMs(dp.timeUnixNano),
+      time_ms: readPointTimeMs(dp.timeUnixNano),
       kind: "sum",
       value: v,
     });
   }
 
-  for (const dp of hist?.dataPoints ?? []) {
+  for (const dp of points(hist)) {
     const count = readCountField(dp.count);
     const sumVal = readDoubleField(dp.sum) ?? 0;
-    const buckets = (dp.bucketCounts as unknown[]) ?? [];
-    const bounds = (dp.explicitBounds as unknown[]) ?? [];
+    const buckets = Array.isArray(dp.bucketCounts) ? (dp.bucketCounts as unknown[]) : [];
+    const bounds = Array.isArray(dp.explicitBounds) ? (dp.explicitBounds as unknown[]) : [];
     if (count === undefined) continue;
     out.push({
       metric_name: name,
       attributes: { ...outerAttrs, ...readAttributes(dp.attributes as Array<{ key?: string; value?: AnyValue }>) },
-      time_ms: readTimeMs(dp.timeUnixNano),
+      time_ms: readPointTimeMs(dp.timeUnixNano),
       kind: "histogram",
       ...temporalityOf(hist?.aggregationTemporality, dp.startTimeUnixNano),
       histogram: {
@@ -258,7 +296,7 @@ function extractDataPoints(
     });
   }
 
-  for (const dp of expHist?.dataPoints ?? []) {
+  for (const dp of points(expHist)) {
     const count = readCountField(dp.count);
     const sumVal = readDoubleField(dp.sum) ?? 0;
     if (count === undefined) continue;
@@ -270,7 +308,7 @@ function extractDataPoints(
     out.push({
       metric_name: name,
       attributes: { ...outerAttrs, ...readAttributes(dp.attributes as Array<{ key?: string; value?: AnyValue }>) },
-      time_ms: readTimeMs(dp.timeUnixNano),
+      time_ms: readPointTimeMs(dp.timeUnixNano),
       kind: "exponential_histogram",
       ...temporalityOf(expHist?.aggregationTemporality, dp.startTimeUnixNano),
       exponential_histogram: {

@@ -5,8 +5,24 @@ The image tags `1`, `1.x` and `latest` track the newest 1.x release.
 
 ## Unreleased
 
+## 1.9.0 (2026-12-13)
+
+- Managed probers accept only plain JSON paths (no filter or script expressions) and stop an evaluation that runs too long, reporting `json_path_too_complex`.
+- Managed probers accept `PROBER_DENY_CIDRS`, a comma-separated list of IP addresses or CIDR ranges that checks may never reach, even when they are public. It applies to DNS check resolvers too.
+- Database checks refuse a few more ways of reaching blocked SQL functions (Postgres Unicode-escape names, the `query_to_xml` family, MySQL hints that lift the execution limit), and Postgres checks set their statement timeout inside the transaction.
+- HTTP checks refuse cloud metadata service addresses (169.254.169.254, the ECS and Azure equivalents, `metadata.google.internal`, names that resolve to them, and their IPv6 spellings), including through redirects, and report `target_not_allowed`. Set `OBSERVER_PROBE_ALLOW_METADATA_TARGETS=true` on the agent to check one on purpose.
+- Redis checks wait for the connection before the first command, so the first sample after a start (and the console Test button) no longer reports a database error against a healthy Redis.
+- Prometheus checks send your `PROMETHEUS_*` credentials only to your own Prometheus URL (same origin and path prefix). They follow redirects on your own origin, and refuse a redirect to another origin.
+- Prometheus, Loki and Elasticsearch checks read at most 10 MB of a response (`json_body_too_large` beyond that), and a secret ref that points at a file reads only a regular file up to 1 MB.
+- Checks stored without optional settings (such as a database statement timeout or a CloudWatch period) now run with the documented defaults instead of reporting a misleading error.
+- The OTLP receiver ignores data points dated more than a few minutes ahead of the agent's clock (it stamps them with the current time), truncates very large attributes, answers malformed payloads with 400, and without a bearer token refuses browser cross-origin requests.
 - Deploy templates for AWS (CloudFormation), Azure, Google Cloud (Cloud Shell) and Oracle Cloud (Resource Manager) put the agent on a small VM inside your own cloud network, so it can check private services there. Each opens no inbound port and installs the agent with the install script.
 - The install script is now `install.sh` in this repository, and every release attaches it and lists it in `SHA256SUMS.txt`. The cloud templates and the cloud-init user data fetch it from the latest release, falling back to `use.observer`.
+- On macOS, running the install script again with a new key keeps the other variables the launchd service sets, such as your check secrets. Before, it kept only the key and the Observer address.
+- Secret refs (`header_refs`, `token_ref`, `connection_string_ref` and the other `*_ref` fields) should now name environment variables that start with `OBSERVER_`, such as `OBSERVER_PG_DSN`. Those always resolve, unless the name is one of the agent's own settings.
+- Names without the `OBSERVER_` prefix still work but are deprecated: the agent logs a warning the first time each one supplies a value. They will stop resolving by default no earlier than agent 1.11.0 and not before 2027-04-01. Rename the variable on the agent host and in the check, or list it in `OBSERVER_PROBE_SECRET_REFS`.
+- `OBSERVER_PROBE_REFS_PREFIX_ONLY=true` applies that coming default now: with no `OBSERVER_PROBE_SECRET_REFS` list, only `OBSERVER_` names resolve.
+- A secret ref can no longer read the agent's own credential-bearing settings: `PROMETHEUS_SERVER_URL`, `PROMETHEUS_TENANT_ID`, `HTTP_PROXY`, `HTTPS_PROXY`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` read as missing, unless you list them in `OBSERVER_PROBE_SECRET_REFS`.
 
 ## 1.8.4 (2026-11-21)
 

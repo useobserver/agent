@@ -12,6 +12,7 @@
 // resolves the value here, and the token never leaves the agent or
 // appears in logs / ProbeResult metadata.
 
+import { BodyTooLargeError, readCappedJson, readCappedText } from "./_capped-body.ts";
 import type { AgentEnv, ProbeResult, ProbeSource } from "../types.ts";
 import { LokiConfigSchema, type LokiConfig } from "@observer/probe-config";
 import { validateWithSchema } from "./_validate.ts";
@@ -107,7 +108,7 @@ export async function execute(config: LokiConfig, _env: AgentEnv = {}): Promise<
     if (!res.ok) {
       let detail = "";
       try {
-        detail = lokiErrorText(await res.text());
+        detail = lokiErrorText(await readCappedText(res));
       } catch {
         /* body unreadable */
       }
@@ -120,7 +121,7 @@ export async function execute(config: LokiConfig, _env: AgentEnv = {}): Promise<
       };
     }
 
-    const data = (await res.json()) as {
+    const data = (await readCappedJson(res)) as {
       data?: { resultType?: string; result?: unknown };
     };
     const resultType = data?.data?.resultType;
@@ -173,6 +174,9 @@ export async function execute(config: LokiConfig, _env: AgentEnv = {}): Promise<
     // matrix or anything unexpected from an instant query.
     return { value: null, timestamp: ts(), status_hint: "no_data", reason: "loki_bad_response", metadata: meta };
   } catch (error) {
+    if (error instanceof BodyTooLargeError) {
+      return { value: null, timestamp: ts(), status_hint: "no_data", reason: "json_body_too_large" };
+    }
     return {
       value: null,
       timestamp: ts(),

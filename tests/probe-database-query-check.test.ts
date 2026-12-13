@@ -204,3 +204,26 @@ describe("checkDatabaseQuery — engine-aware quoting", () => {
     });
   }
 });
+
+describe("checkSelectOnly: lexer bypass forms", () => {
+  it("refuses Postgres Unicode-escape identifiers and strings", () => {
+    expect(checkSelectOnly('SELECT U&"pg\\005fterminate_backend"(1)', "postgres").ok).toBe(false);
+    expect(checkSelectOnly("SELECT U&'a'", "postgres").ok).toBe(false);
+    expect(checkSelectOnly("SELECT 1 AS menu", "postgres").ok).toBe(true);
+  });
+  it("refuses the functions that run SQL given as text", () => {
+    for (const f of ["query_to_xml", "query_to_xml_and_xmlschema", "table_to_xml", "cursor_to_xml"]) {
+      expect(checkSelectOnly(`SELECT ${f}('select 1', true, true, '')`, "postgres").ok).toBe(false);
+    }
+  });
+  it("refuses MySQL hints that lift limits but allows other hints", () => {
+    expect(checkSelectOnly("SELECT /*+ MAX_EXECUTION_TIME(0) */ 1", "mysql").ok).toBe(false);
+    expect(checkSelectOnly("SELECT /*+ SET_VAR(sql_mode='') */ 1", "mysql").ok).toBe(false);
+    expect(checkSelectOnly("SELECT /*+ NO_INDEX(t) */ COUNT(*) FROM t", "mysql").ok).toBe(true);
+  });
+  it("keeps MAX_EXECUTION_TIME hints within the probe timeout range", () => {
+    expect(checkSelectOnly("SELECT /*+ MAX_EXECUTION_TIME(2000) */ COUNT(*) FROM t", "mysql").ok).toBe(true);
+    expect(checkSelectOnly("SELECT /*+ MAX_EXECUTION_TIME(60001) */ 1", "mysql").ok).toBe(false);
+    expect(checkSelectOnly("SELECT /*+ MAX_EXECUTION_TIME */ 1", "mysql").ok).toBe(false);
+  });
+});

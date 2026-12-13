@@ -357,7 +357,8 @@ describe("database probes run read-only, one statement", () => {
     const r = await dbSource.execute({ ...baseConfig, connection_string_ref: "PG_DSN_RO_TEST" });
     expect(r.value).toBe(1);
     expect(pgBegins).toEqual(["read only"]);
-    expect(pgUnsafeOpts).toEqual([{ simple: false }]);
+    // SET LOCAL statement_timeout first, then the probe query.
+    expect(pgUnsafeOpts).toEqual([{ simple: false }, { simple: false }]);
   });
 
   it("mysql opens a READ ONLY transaction and rolls it back", async () => {

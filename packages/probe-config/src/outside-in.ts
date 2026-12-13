@@ -14,7 +14,10 @@
 //   - targets must be public: classifyIp() blocks private, loopback,
 //     link-local, CGNAT, metadata, multicast, documentation and reserved
 //     ranges for IPv4 and IPv6 (incl. v4-mapped / NAT64 / 6to4 / Teredo);
-//   - hostnames must be fully qualified and not under internal suffixes.
+//   - hostnames must be fully qualified and not under internal suffixes;
+//   - an http json_path is a plain path of names and array indexes (see
+//     isSimpleJsonPath): the tenant controls both the expression and the
+//     JSON, and the evaluation is synchronous on the shared prober.
 //
 // Pure TypeScript with no Node imports: the console form bundles it.
 // The DNS-resolution half of the guard (resolve, vet every answer, pin)
@@ -73,6 +76,46 @@ const FORBIDDEN_REQUEST_HEADERS = new Set([
 export function isForbiddenProberHeader(name: string): boolean {
   const n = name.trim().toLowerCase();
   return FORBIDDEN_REQUEST_HEADERS.has(n) || n.startsWith("proxy-");
+}
+
+/** Most steps (names or indexes) in a hosted check's json_path. */
+export const OUTSIDE_IN_JSON_PATH_MAX_STEPS = 32;
+
+// One step after the root: .name, [index], ['quoted name'] or ["quoted name"].
+// Names and quoted names use a narrow character set so that nothing in them
+// can turn into a JSONPath operator (*, .., ^, ~, unions, slices, filters,
+// scripts, @ type selectors).
+const SIMPLE_JSON_PATH_STEP = /^(?:\.([A-Za-z0-9_-]+)|\[(?:(\d{1,9})|'([A-Za-z0-9 _./+-]+)'|"([A-Za-z0-9 _./+-]+)")\])/;
+
+/**
+ * True for a json_path a hosted check may use: an optional `$` (or a leading
+ * bare name) followed by up to OUTSIDE_IN_JSON_PATH_MAX_STEPS names and array
+ * indexes, like `$.data.items[0].value` or `$['a key'].v`. Recursive descent,
+ * wildcards, unions, slices, filters and script expressions are refused:
+ * their work grows with the response. The agent accepts full JSONPath.
+ */
+export function isSimpleJsonPath(path: unknown): boolean {
+  if (typeof path !== "string" || path.length === 0 || path.length > 256) return false;
+  let rest = path;
+  let steps = 0;
+  if (rest.startsWith("$")) {
+    rest = rest.slice(1);
+  } else {
+    const lead = /^[A-Za-z0-9_-]+/.exec(rest);
+    if (!lead) return false;
+    rest = rest.slice(lead[0].length);
+    steps = 1;
+  }
+  while (rest.length > 0) {
+    const m = SIMPLE_JSON_PATH_STEP.exec(rest);
+    if (!m) return false;
+    const quoted = m[3] ?? m[4];
+    // jsonpath-plus reads ['..'] as recursive descent.
+    if (quoted !== undefined && /^\.+$/.test(quoted)) return false;
+    rest = rest.slice(m[0].length);
+    if (++steps > OUTSIDE_IN_JSON_PATH_MAX_STEPS) return false;
+  }
+  return true;
 }
 
 // ── IP parsing ────────────────────────────────────────────────────────────
@@ -422,13 +465,29 @@ export type OutsideInConfigResult =
   | { ok: true; sourceType: OutsideInSourceType; config: Record<string, unknown> }
   | { ok: false; code: string; message: string; field?: string; issues?: unknown };
 
+export interface OutsideInValidateOptions {
+  /**
+   * The config is already stored (handing a check out, running it). The
+   * plain-json_path rule applies only when a json_path is created or changed,
+   * so a stored path that is not plain keeps running, bounded by the
+   * prober's evaluator budget.
+   */
+  stored?: boolean;
+  /** The json_path currently stored for this check; resubmitting it unchanged passes. */
+  currentJsonPath?: unknown;
+}
+
 /**
  * Validate an outside-in check's probe config. Runs the normal per-type Zod
  * schema, then the prober policy: allowed type, no env-var refs, public
  * static target, bounded timeouts, no framing headers, public resolver.
  * Returns the parsed config (defaults filled) on success.
  */
-export function validateOutsideInConfig(sourceType: unknown, config: unknown): OutsideInConfigResult {
+export function validateOutsideInConfig(
+  sourceType: unknown,
+  config: unknown,
+  opts: OutsideInValidateOptions = {},
+): OutsideInConfigResult {
   if (!isOutsideInSourceType(sourceType)) {
     return {
       ok: false,
@@ -506,6 +565,20 @@ export function validateOutsideInConfig(sourceType: unknown, config: unknown): O
       }
       const bad = hostField("url", u.hostname);
       if (bad) return bad;
+      if (
+        cfg.json_path !== undefined &&
+        !opts.stored &&
+        !(opts.currentJsonPath !== undefined && cfg.json_path === opts.currentJsonPath) &&
+        !isSimpleJsonPath(cfg.json_path)
+      ) {
+        return {
+          ok: false,
+          code: "json_path_not_allowed",
+          message:
+            "Hosted checks accept a plain JSON path of names and array indexes, like $.data.items[0].value. Use the in-network agent for wildcards, recursive descent (..), filters or scripts.",
+          field: "json_path",
+        };
+      }
       const headers = (cfg.headers ?? {}) as Record<string, string>;
       for (const name of Object.keys(headers)) {
         if (isForbiddenProberHeader(name)) {

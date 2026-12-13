@@ -59,6 +59,13 @@ function lexSql(sql: string, dialect: SqlDialect): Lexed {
     const ch = sql[i]!;
     const next = sql[i + 1];
 
+    // Postgres Unicode-escape forms U&"..." and U&'...': the engine decodes
+    // escapes the lexer would not, so a function name could be spelled in a
+    // way the deny list cannot see. No real monitoring query needs them.
+    if (dialect === "postgres" && (ch === "U" || ch === "u") && next === "&" && (sql[i + 2] === '"' || sql[i + 2] === "'") && !(i > 0 && WORD.test(sql[i - 1]!))) {
+      return { ok: false, code: "", reason: "Unicode-escape (U&) literals and identifiers are not allowed" };
+    }
+
     // Comments.
     if (ch === "-" && next === "-") {
       const after = sql[i + 2];
@@ -78,6 +85,21 @@ function lexSql(sql: string, dialect: SqlDialect): Lexed {
     if (ch === "/" && next === "*") {
       if (dialect === "mysql" && sql[i + 2] === "!") {
         return { ok: false, code: "", reason: "MySQL executable comments (/*! */) are not allowed" };
+      }
+      // MySQL optimizer hints (/*+ ... */) are applied by the server. Most are
+      // harmless, but SET_VAR and RESOURCE_GROUP change session limits, so a
+      // hint naming them is refused. MAX_EXECUTION_TIME stays allowed within
+      // the probe timeout range (1 to 60000 ms), since queries already use it
+      // to stop early; 0 (no limit) or more is refused.
+      if (dialect === "mysql" && sql[i + 2] === "+") {
+        const end = sql.indexOf("*/", i + 3);
+        const hint = end < 0 ? sql.slice(i + 3) : sql.slice(i + 3, end);
+        const met = [...hint.matchAll(/\bMAX_EXECUTION_TIME\s*\(\s*([^)]*)\)/gi)];
+        const metOk = met.every((m) => /^\d+$/.test(m[1]!.trim()) && Number(m[1]) >= 1 && Number(m[1]) <= 60_000);
+        const metBare = (hint.match(/\bMAX_EXECUTION_TIME\b/gi) ?? []).length !== met.length;
+        if (/\b(SET_VAR|RESOURCE_GROUP)\b/i.test(hint) || !metOk || metBare) {
+          return { ok: false, code: "", reason: "MySQL optimizer hints that change limits are not allowed" };
+        }
       }
       let depth = 1;
       i += 2;
@@ -209,6 +231,12 @@ const SIDE_EFFECT_FN = new RegExp(
       "PG_LOGICAL_EMIT_MESSAGE",
       "PG_\\w*REPLICATION_SLOT\\w*",
       "DBLINK\\w*",
+      // Run the SQL text in their argument, which the lexer blanks.
+      "QUERY_TO_XML\\w*",
+      "TABLE_TO_XML\\w*",
+      "CURSOR_TO_XML\\w*",
+      "SCHEMA_TO_XML\\w*",
+      "DATABASE_TO_XML\\w*",
       "GET_LOCK",
       "RELEASE_LOCK",
       "RELEASE_ALL_LOCKS",
