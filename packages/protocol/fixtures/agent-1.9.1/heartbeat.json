@@ -12,12 +12,12 @@
     "queue_depth": 0,
     "queue_oldest_age_seconds": 0,
     "queue_capacity": 200000,
-    "agent_started_at": "2026-12-25T20:31:24.144Z",
+    "agent_started_at": "2026-12-26T12:16:41.964Z",
     "source_types_active": [],
     "custom_probes": [],
     "build": {
-      "channel": "source",
-      "commit": null,
+      "channel": "official",
+      "commit": "b27fb09a3342c5195d9823db046d8791e033c487",
       "source_hash": "3091900fb074d8ec0c669443df46013bc138083810033dd01987d792a7abb7ff"
     },
     "hostname": "fixture-host"
