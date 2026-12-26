@@ -418,6 +418,9 @@ export function createProber(
       }
       refused = true;
       scheduled.clear();
+      // Ask for the whole set again next time: an "unchanged" answer once the
+      // credential is right would leave the prober refused for good.
+      version = null;
       return;
     }
     refused = false;
@@ -524,11 +527,13 @@ export function createProber(
       inflight++;
       const intervalMs = Math.max(1, Number(s.check.interval) || 1) * 60_000;
       s.nextRunAt = t + intervalMs;
-      const run = runProberCheck(s.check, deps);
+      const check = s.check;
+      const run = runProberCheck(check, deps);
       const p = withDeadline(run, checkDeadlineMs, "check")
         .then((item) => {
-          // Dropped from the set mid-run (deleted / reassigned): discard.
-          if (scheduled.get(s.check.id) !== s) return;
+          // Dropped from the set or edited mid-run: the result answers a
+          // question nobody asks any more.
+          if (scheduled.get(check.id) !== s || s.check !== check) return;
           // Finished while this process ran late: the timing measured the
           // prober, so the result is not sent.
           if (lagBuckets[lagBuckets.length - 1] > SKIP_RESULT_LAG_MS) {
@@ -631,7 +636,8 @@ export function createProber(
       return;
     }
     void res.body?.cancel().catch(() => {});
-    if (res.status === 429 || res.status >= 500 || res.status === 401 || res.status === 403) {
+    // 404: the results route never sends one, an ingress without a route does.
+    if ([401, 403, 404, 429].includes(res.status) || res.status >= 500) {
       backoff(`HTTP ${res.status}`);
       return;
     }

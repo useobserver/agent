@@ -181,6 +181,21 @@ describe("drain controller — cloud-outage simulation", () => {
     expect(ctrl.currentBackoffMs()).toBe(1);
   });
 
+  it("a 404 keeps the queue: the receiver never sends one, a proxy without a route does", async () => {
+    buf = createBuffer(bufferPath);
+    for (let i = 0; i < 5; i++) buf.enqueue({ metric_id: `m${i}` });
+    let status = 404;
+    const post = async (rows) => {
+      if (status) throw Object.assign(new Error(`HTTP ${status}`), { status });
+      return { accepted: rows.length, rejected: [] };
+    };
+    const ctrl = createDrainController({ buffer: buf, post, backoffMinMs: 1, backoffMaxMs: 8 });
+    expect(await ctrl.drainOnce()).toEqual({ acked: 0, dropped: 0, paused: true });
+    expect(buf.size()).toBe(5);
+    status = 0;
+    expect(await ctrl.drainOnce()).toEqual({ acked: 5, dropped: 0, paused: false });
+  });
+
   it("drain drops an unparseable buffer row instead of getting stuck", () => {
     // The buffer's enqueue serializes JSON, but a corrupted DB row
     // could be unparseable. Confirm the controller does not loop on it.

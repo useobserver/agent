@@ -66,11 +66,12 @@ describe("prometheus.ts through the shared parser", () => {
   };
   const env = { prometheusUrl: "http://prom.test:9090" };
 
-  it("value and sample timestamp", async () => {
+  it("value, dated by the agent's clock and not the server's", async () => {
+    const before = Date.now();
     respond(JSON.stringify(vector([1700000000, "12.5"])));
     const r = await promExecute({ query: "up" } as never, env);
     expect(r.value).toBe(12.5);
-    expect(r.timestamp).toBe(new Date(1700000000 * 1000).toISOString());
+    expect(Date.parse(r.timestamp)).toBeGreaterThanOrEqual(before);
     expect(r.reason).toBeUndefined();
   });
 

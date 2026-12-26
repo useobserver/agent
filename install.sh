@@ -34,13 +34,25 @@
 #   OBSERVER_INSTALL_BASE_URL  TEST ONLY. Replaces
 #                              https://github.com/useobserver/agent/releases so
 #                              the installer's tests can serve fake releases
-#                              from a local server. Never set it otherwise.
+#                              from a local server. The script stops unless
+#                              OBSERVER_INSTALL_TEST_MODE=1 is set too.
+#                              Never set either otherwise.
 #
 # Exit codes: 0 done, 1 error, 2 unsupported platform.
 
 set -eu
 
-RELEASES="${OBSERVER_INSTALL_BASE_URL:-https://github.com/useobserver/agent/releases}"
+RELEASES="https://github.com/useobserver/agent/releases"
+# The override replaces the host of both the binary and its checksum file, so it
+# is honoured only when a second variable says this is a test run.
+if [ -n "${OBSERVER_INSTALL_BASE_URL:-}" ]; then
+  if [ "${OBSERVER_INSTALL_TEST_MODE:-}" = "1" ]; then
+    RELEASES="$OBSERVER_INSTALL_BASE_URL"
+  else
+    printf '%s\n' "error: OBSERVER_INSTALL_BASE_URL is for the installer's own tests and is not used unless OBSERVER_INSTALL_TEST_MODE=1 is also set. Unset it to install from GitHub." >&2
+    exit 1
+  fi
+fi
 DEFAULT_CLOUD="https://use.observer"
 DOCKER_DOCS="https://docs.use.observer/agent/quickstart/install-docker"
 LABEL="use.observer.agent"
@@ -53,6 +65,7 @@ BUFFER="$STATE_DIR/observer-agent-buffer.db"
 
 version=""
 cloud_url="$DEFAULT_CLOUD"
+cloud_url_set=0
 prefix="/usr/local/bin"
 no_service=0
 uninstall=0
@@ -100,9 +113,10 @@ while [ $# -gt 0 ]; do
     --cloud-url)
       [ $# -ge 2 ] || die "--cloud-url needs a value"
       cloud_url="$2"
+      cloud_url_set=1
       shift 2
       ;;
-    --cloud-url=*) cloud_url="${1#*=}"; shift ;;
+    --cloud-url=*) cloud_url="${1#*=}"; cloud_url_set=1; shift ;;
     --prefix)
       [ $# -ge 2 ] || die "--prefix needs a value"
       prefix="$2"
@@ -132,6 +146,12 @@ case "$cloud_url" in
   *[!A-Za-z0-9._~:/?#@!\&+,\;=%-]*) die "--cloud-url contains characters that are not allowed" ;;
 esac
 cloud_url="${cloud_url%/}"
+# Cleartext carries the agent key and every result. A self-hosted cloud on a
+# private network may still use it, so this warns instead of refusing.
+case "$cloud_url" in
+  http://localhost | http://localhost[:/]* | http://127.0.0.1 | http://127.0.0.1[:/]* | "http://[::1]" | "http://[::1]"[:/]*) ;;
+  http://*) warn "warning: --cloud-url uses http://, so the agent key and results cross the network unencrypted. Use https:// unless this is a trusted private network." ;;
+esac
 case "$prefix" in
   /*) ;;
   *) die "--prefix must be an absolute path" ;;
@@ -198,6 +218,10 @@ StateDirectory=observer-agent
 WorkingDirectory=$STATE_DIR
 Restart=always
 RestartSec=5
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
 
 [Install]
 WantedBy=multi-user.target
@@ -265,11 +289,21 @@ act_root() {
   if [ "$dry_run" = "0" ]; then as_root "$@"; fi
 }
 
+# Downloads are https only; a test run may serve its fake release over file://
+# or http://.
+fetch_proto="=https"
+if [ "${OBSERVER_INSTALL_TEST_MODE:-}" = "1" ]; then fetch_proto="=https,http,file"; fi
+
 fetch() {
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 2 -o "$2" "$1"
+    curl -fsSL --retry 2 --proto "$fetch_proto" --proto-redir '=https' -o "$2" "$1"
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -O "$2" "$1"
+    # BusyBox wget (Alpine) has no --https-only; the URL is https there anyway.
+    if [ "$fetch_proto" = "=https" ] && wget --help 2>&1 | grep -q -- '--https-only'; then
+      wget -q --https-only -O "$2" "$1"
+    else
+      wget -q -O "$2" "$1"
+    fi
   else
     die "curl or wget is required"
   fi
@@ -480,11 +514,20 @@ case "$mode" in
     if [ "$need_key" = "1" ]; then
       say "+ write $ENV_FILE (mode 0600, AGENT_KEY hidden)"
       if [ "$dry_run" = "0" ]; then
-        write_root_file "$ENV_FILE" 0600 <<EOF
-AGENT_KEY="$key"
-CLOUD_SERVER_URL="$cloud_url"
-BUFFER_PATH="$BUFFER"
-EOF
+        existing=""
+        if [ -f "$ENV_FILE" ]; then existing="$(as_root cat "$ENV_FILE")"; fi
+        # A new key replaces only the AGENT_KEY line. The cloud address and the
+        # buffer path stay as they are unless --cloud-url is given, and every
+        # other line (proxy settings, secret references, debug options) is kept.
+        old_url="$(printf '%s\n' "$existing" | grep -m1 '^CLOUD_SERVER_URL=' || true)"
+        old_buf="$(printf '%s\n' "$existing" | grep -m1 '^BUFFER_PATH=' || true)"
+        rest="$(printf '%s\n' "$existing" | grep -v -e '^AGENT_KEY=' -e '^CLOUD_SERVER_URL=' -e '^BUFFER_PATH=' || true)"
+        if [ "$cloud_url_set" = "1" ] || [ -z "$old_url" ]; then old_url="CLOUD_SERVER_URL=\"$cloud_url\""; fi
+        [ -n "$old_buf" ] || old_buf="BUFFER_PATH=\"$BUFFER\""
+        {
+          printf 'AGENT_KEY="%s"\n%s\n%s\n' "$key" "$old_url" "$old_buf"
+          if [ -n "$(printf '%s' "$rest" | tr -d '[:space:]')" ]; then printf '%s\n' "$rest"; fi
+        } | write_root_file "$ENV_FILE" 0600
       fi
     else
       say "Keeping the key in $ENV_FILE"
@@ -501,6 +544,11 @@ EOF
     act xattr -d com.apple.quarantine "$bin" 2>/dev/null || true
     act mkdir -p "$home/Library/LaunchAgents" "$home/Library/Logs" "$work_dir"
     if [ "$need_key" = "1" ]; then
+      if [ "$cloud_url_set" = "0" ] && [ -f "$plist" ]; then
+        # A new key keeps the cloud address already in the plist.
+        old_url="$(sed -n '/<key>CLOUD_SERVER_URL<\/key>/{n;s|.*<string>\(.*\)</string>.*|\1|p;}' "$plist" | sed -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g' | head -n1)"
+        if [ -n "$old_url" ]; then cloud_url="$old_url"; fi
+      fi
       say "+ write $plist (mode 0600, AGENT_KEY hidden)"
       if [ "$dry_run" = "0" ]; then
         (umask 077 && launchd_plist "$key" >"$plist.new")

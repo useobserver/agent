@@ -1,5 +1,8 @@
 // agent/index.ts — Bun runtime entry point.
 
+// Must stay the first import: it answers `--version` and exits before any other
+// module opens a file or a port.
+import "./version-flag.ts";
 import crypto from "node:crypto";
 import os from "node:os";
 import pkg from "../package.json" with { type: "json" };
@@ -13,6 +16,7 @@ import { describeCustomProbes } from "./sources/custom/registry.ts";
 import { getBuildInfo } from "./build-info.ts";
 import { evaluate } from "./evaluator.ts";
 import { createDefinitionsRefresher } from "./definitions-refresh.ts";
+import { scheduleEvery, type ScheduleOptions, type SchedulerHandle } from "./schedule.ts";
 import { DEFINITIONS_VERSION_HEADER, HEARTBEAT_RELAY_CLOUD_PATH, type HeartbeatRelayBatch } from "@observer/protocol";
 import {
   createRelayForwarder,
@@ -628,43 +632,14 @@ function probeLabel(definition: MetricDefinition): string {
   return `${definition.source_type} metric=${definition.id}`;
 }
 
-interface SchedulerHandle {
-  stop(): void;
-}
-
-function scheduleEvery(
-  minutes: number,
-  fn: () => Promise<void>,
-  opts: { immediate?: boolean } = {},
-): SchedulerHandle {
-  // Input validation: Math.max propagates NaN, and setInterval(fn, NaN)
-  // clamps to ~1ms — a null/garbage interval from a cloud regression
-  // would otherwise hot-loop the probe thousands of times per second.
-  const m = Number(minutes);
-  const ms = Number.isFinite(m) && m > 0 ? Math.max(1_000, Math.floor(m * 60_000)) : 60_000;
-  const run = (): void => {
-    fn().catch((e) => {
+const schedule = (minutes: number, fn: () => Promise<void>, opts: ScheduleOptions = {}): SchedulerHandle =>
+  scheduleEvery(minutes, fn, {
+    ...opts,
+    onError: (e) => {
       const msg = e instanceof Error ? e.message : String(e);
       log("ERROR", `scheduled task error: ${msg}`);
-    });
-  };
-  // Optional immediate first run (small jitter so a fleet of metrics
-  // doesn't stampede the target at boot). Without this, a bare
-  // setInterval waits one full interval before the first evaluation —
-  // which combined with any job-rebuild shorter than the interval means
-  // the job NEVER fires (the pre-2026-07 frozen-status bug).
-  let initialTimer: ReturnType<typeof setTimeout> | null = null;
-  if (opts.immediate) {
-    initialTimer = setTimeout(run, 500 + Math.random() * 7_500);
-  }
-  const handle = setInterval(run, ms);
-  return {
-    stop: () => {
-      if (initialTimer) clearTimeout(initialTimer);
-      clearInterval(handle);
     },
-  };
-}
+  });
 
 // Per-metric scheduled jobs + dedup state. Entries survive definition
 // refreshes when the probe-relevant fields are unchanged (see
@@ -677,9 +652,22 @@ interface MetricJobEntry {
   defHash: string;
   pollingJob: SchedulerHandle;
   pushJob: SchedulerHandle;
-  state: { lastStatus: string | null };
+  /**
+   * lastStatus: what was last queued (dedup). retired: the definition changed
+   * or went away. A probe still running at that moment must not report: its
+   * verdict belongs to the old definition, it can land after the new job's
+   * first result, and with the new job seeing no change of its own it would
+   * stand until the next forced push.
+   */
+  state: { lastStatus: string | null; retired: boolean };
 }
 const metricJobs = new Map<string, MetricJobEntry>();
+
+function retireJobs(entry: MetricJobEntry): void {
+  entry.state.retired = true;
+  entry.pollingJob.stop();
+  entry.pushJob.stop();
+}
 
 // Fingerprint of every field that affects probing or evaluation. Title
 // or description edits don't churn jobs; interval, config, threshold,
@@ -742,8 +730,7 @@ const applyDefinitions = async (metricDefinitions: MetricDefinition[]): Promise<
       continue;
     }
     if (existing) {
-      existing.pollingJob.stop();
-      existing.pushJob.stop();
+      retireJobs(existing);
       metricJobs.delete(id);
     }
     const thresholdFields = {
@@ -774,7 +761,7 @@ const applyDefinitions = async (metricDefinitions: MetricDefinition[]): Promise<
       s.unhealthy_value = thresholdFields.unhealthy_value;
     }
 
-    const state: MetricJobEntry["state"] = { lastStatus: null };
+    const state: MetricJobEntry["state"] = { lastStatus: null, retired: false };
     const label = probeLabel(definition);
     const runProbe = () => sources.execute(definition, sourceEnv());
 
@@ -793,8 +780,9 @@ const applyDefinitions = async (metricDefinitions: MetricDefinition[]): Promise<
 
     // Evaluates immediately (jittered) so a new/changed metric — and
     // every metric after an agent restart — reports within seconds
-    // instead of one full interval later.
-    const pollingJob = scheduleEvery(
+    // instead of one full interval later. Later runs are spread over the
+    // interval (see schedule.ts).
+    const pollingJob = schedule(
       interval,
       async () => {
         counters.evaluations += 1;
@@ -802,6 +790,7 @@ const applyDefinitions = async (metricDefinitions: MetricDefinition[]): Promise<
         try {
           const probeStartedAt = Date.now();
           const result = await runProbe();
+          if (state.retired) return;
           // Single evaluation entry point: handles no_data, null, and
           // non-finite values uniformly (non-finite → no_data, never a
           // spurious "degraded"). Replaces the inline evaluateStatus + casts.
@@ -837,6 +826,7 @@ const applyDefinitions = async (metricDefinitions: MetricDefinition[]): Promise<
             state.lastStatus = ev.status;
           }
         } catch (error) {
+          if (state.retired) return;
           const msg = error instanceof Error ? error.message : String(error);
           handleError(`Unexpected throw from probe ${label}: ${msg}`, error);
           if (state.lastStatus !== "no_data") {
@@ -866,10 +856,11 @@ const applyDefinitions = async (metricDefinitions: MetricDefinition[]): Promise<
     // every tick — value or not, throw or not — because the cloud's
     // freshness window (classifyMetricFreshness) is keyed off this
     // cadence; a silent tick reads as a dead agent.
-    const pushJob = scheduleEvery(interval_agent_push, async () => {
+    const pushJob = schedule(interval_agent_push, async () => {
       try {
         const probeStartedAt = Date.now();
         const result = await runProbe();
+        if (state.retired) return;
         const ev = evaluate(definition, result);
         if (ev.status === "no_data") {
           log("WARN", `no_data: ${label} reason=${ev.reason ?? "no_data"} elapsed_ms=${Date.now() - probeStartedAt}`);
@@ -893,6 +884,7 @@ const applyDefinitions = async (metricDefinitions: MetricDefinition[]): Promise<
         });
         state.lastStatus = ev.status;
       } catch (error) {
+        if (state.retired) return;
         const msg = error instanceof Error ? error.message : String(error);
         handleError(`Unexpected throw from probe ${label}: ${msg}`, error);
         // Still emit — forced push refreshes even without a value.
@@ -922,8 +914,7 @@ const applyDefinitions = async (metricDefinitions: MetricDefinition[]): Promise<
   // are logged but never block the polling tick.
   for (const [id, entry] of [...metricJobs.entries()]) {
     if (!seenIds.has(id)) {
-      entry.pollingJob.stop();
-      entry.pushJob.stop();
+      retireJobs(entry);
       metricJobs.delete(id);
       definitionState.delete(id);
       sources.disposeForMetric(id).catch((e: unknown) => {
@@ -1066,8 +1057,7 @@ async function shutdown(signal: string): Promise<void> {
     /* already stopped */
   }
   for (const entry of metricJobs.values()) {
-    entry.pollingJob.stop();
-    entry.pushJob.stop();
+    retireJobs(entry);
   }
   metricJobs.clear();
   try {

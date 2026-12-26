@@ -1,13 +1,15 @@
 // Build provenance for the heartbeat (agent 1.5.0+).
 //
 // Two channels:
-//   - "official": the public image CI writes build-info.json next to the
-//     package root at build time ({version, commit, channel, source_hash}).
+//   - "official": built by the public repo's CI. The image carries a
+//     build-info.json next to the package root ({version, commit, channel,
+//     source_hash}); a standalone binary has the same facts compiled in,
+//     because it has no files beside it (scripts/build-binary.mjs).
 //     The source hash is computed by the SAME algorithm below over the
 //     vendored src/ tree, so cloud-side comparison against the published
-//     per-release hash detects a patched image.
-//   - "source": no build-info.json → running from a checkout. The hash is
-//     computed live at boot over src/.
+//     per-release hash detects a patched build.
+//   - "source": a checkout, whose hash is computed live at boot over src/,
+//     or a binary compiled anywhere else.
 //
 // This is self-reported telemetry, not a security boundary — the agent is
 // open source and a fork can send anything. It exists so the dashboard can
@@ -50,10 +52,18 @@ export function computeSourceHash(rootDir: string): string {
   return h.digest("hex");
 }
 
+// JSON of an AgentBuildInfo. scripts/build-binary.mjs replaces the identifier
+// when it compiles a binary (bun build --define); it does not exist elsewhere.
+declare const __AGENT_BUILD_INFO__: string | undefined;
+
 let cached: AgentBuildInfo | null = null;
 
 export function getBuildInfo(): AgentBuildInfo {
   if (cached) return cached;
+  if (typeof __AGENT_BUILD_INFO__ === "string") {
+    cached = JSON.parse(__AGENT_BUILD_INFO__) as AgentBuildInfo;
+    return cached;
+  }
   try {
     const baked = join(PKG_ROOT, "build-info.json");
     if (existsSync(baked)) {

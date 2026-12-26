@@ -139,7 +139,11 @@ export async function execute(config: PrometheusConfig, env: AgentEnv = {}): Pro
         ...(parsed.metadata ? { metadata: parsed.metadata } : {}),
       };
     }
-    return { value: parsed.value, timestamp: parsed.timestamp };
+    // The agent's clock, not the sample's own time (the moment Prometheus ran
+    // the query, on its clock): a server a few minutes behind would make a
+    // recovery look older than the failure before it, and one ahead would have
+    // every value refused as coming from the future.
+    return { value: parsed.value, timestamp: ts() };
   } catch (error) {
     if (error instanceof BodyTooLargeError) {
       return { value: null, timestamp: ts(), status_hint: "no_data", reason: "json_body_too_large" };

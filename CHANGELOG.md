@@ -5,6 +5,37 @@ The image tags `1`, `1.x` and `latest` track the newest 1.x release.
 
 ## Unreleased
 
+## 1.9.1 (2026-12-26)
+
+- Checks that share an interval no longer all run at the same moment. After its first run, each check and each regular push gets its own place in the interval and keeps it, so your services and the push queue see a steady flow instead of a spike every round. No check runs less often than before.
+- `observer-agent --version` (or `-v`) prints the version and build, without a key. Before, it started the agent.
+- The standalone binaries report themselves to Observer as official builds. Before, the console showed "Source build" for every binary installed on Linux, macOS or Windows.
+- CloudWatch and OTLP checks date a result by the moment they read it. Before, they used the data point's own time, so a check on a slow metric (a 15-minute or one-hour CloudWatch period) could show as delayed or without data while it ran well.
+- Prometheus and Loki checks date a result by the agent's clock. Before, a server whose clock was a few minutes off could have its values refused, or a recovery ignored.
+- When you change a check while it is running, the result of the old version is dropped. Before, it could arrive after the first result of the new one and stay on the page until the next change.
+- A check that never gets an answer reports `ETIMEDOUT` after 90 seconds at the latest. Before, a database session that stopped answering between two statements left its check silent.
+- MySQL checks work on MariaDB. Before, every one failed with a database error, because MariaDB names the query time limit differently.
+- CloudWatch checks on a `Sum` or a `SampleCount` read the last period that has ended. Before, they read the period still running, which counts only part of it and could turn a healthy check unhealthy.
+- The CPU figure of a host that runs virtual machines no longer counts their time twice.
+- OTLP checks wait for the first data after the agent starts, up to two minutes. Before, every restart of the agent reported no data on them, and a cumulative histogram showed its lifetime count for a moment.
+- An OTLP point that a service sends twice no longer reads as zero.
+- HTTP checks look for the text an answer has to contain in its first 1 MB. Before it was the first 4 KB, or a little more when the network sent larger pieces, so a text further down the page could be found one minute and missed the next.
+- DNS checks compare an expected IP address as a whole. Before, an expected `203.0.113.1` also accepted `203.0.113.10`.
+- HTTP checks follow redirects to `http` and `https` addresses only, and report `redirect_scheme_not_allowed` for anything else. Before, a redirect to a `file:` address made the agent read a file on its own host.
+- MySQL checks refuse MariaDB's executable comments (`/*M! ... */`), as they already refuse MySQL's.
+- Postgres and MySQL checks read two rows at most, which is enough to say that a query returns more than one. Before, a query without a `LIMIT` on a big table loaded all of it into the agent's memory.
+- A Redis check opens a new connection after one that stopped answering. Before, it could report a timeout for many minutes after a failover, with Redis up again. Postgres and MySQL checks no longer hold on to such a connection either.
+- Postgres checks say that the connection failed when the server closes it or does not answer the connect. Before, they reported a general database error.
+- When the file that holds unsent results is damaged (a power cut, a failing disk), the agent moves it aside and starts a new one. Before, some damage left the agent silent until someone deleted the file, restarts included.
+- A 404 on the way to Observer, such as from a proxy that has no route for a moment, no longer empties the queue of unsent results.
+- A console test or CloudWatch metric search that never finishes is given up after a minute. Before, it stopped every later one until the agent was restarted.
+- The CloudWatch metric search says when the list is cut at 500 metrics.
+- Ping checks read the latency on Alpine Linux. Before, they reported that no reply came. A name that cannot be resolved is reported as such on more systems.
+- WebSocket checks no longer leave a connection open on every run against a server that accepts it and never answers.
+- OTLP checks stored without an age limit use the documented two minutes. Before, their last value never went stale.
+- The network rate of a host is right on a busy machine, where the half-second measurement takes longer.
+- Updated the MySQL client (security release of `mysql2`).
+
 ## 1.9.0 (2026-12-13)
 
 - Managed probers accept only plain JSON paths (no filter or script expressions) and stop an evaluation that runs too long, reporting `json_path_too_complex`.

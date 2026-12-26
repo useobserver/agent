@@ -176,6 +176,9 @@ export function createOtlpReceiver(opts: OtlpReceiverOptions): OtlpReceiverHandl
     // newer one; it must not replace (or become the baseline for) it.
     if (prev && dp.time_ms < prev.time_ms) return;
     if (prev && dp.temporality === "cumulative") {
+      // The same point again (the exporter missed our answer and sent it once
+      // more): measured against itself it would read as nothing happened.
+      if (dp.time_ms === prev.time_ms) return;
       const w = cumulativeWindow(prev, dp);
       if (w) dp.window = w;
     }
@@ -365,6 +368,21 @@ export function createOtlpReceiver(opts: OtlpReceiverOptions): OtlpReceiverHandl
 let singleton: OtlpReceiverHandle | null = null;
 let singletonStartPromise: Promise<void> | null = null;
 
+/**
+ * What services have sent so far is gone after a restart, and they send again
+ * on their own interval: once a minute by default, and a cumulative histogram
+ * needs two points before a rate can be read from it. Until that long after
+ * the receiver started, an empty buffer says nothing about a service.
+ */
+export const OTLP_WARM_UP_MS = 125_000;
+let warmUpMs = OTLP_WARM_UP_MS;
+let warmUntil = 0;
+
+/** Milliseconds left of the warm-up after the receiver started, 0 once over. */
+export function otlpWarmUpLeftMs(): number {
+  return Math.max(0, warmUntil - Date.now());
+}
+
 export function getOtlpReceiver(): OtlpReceiverHandle | null {
   return singleton;
 }
@@ -390,7 +408,11 @@ export function configureOtlpReceiverFromEnv(env: NodeJS.ProcessEnv = process.en
 export async function startOtlpReceiverOnce(): Promise<OtlpReceiverHandle | null> {
   const r = configureOtlpReceiverFromEnv();
   if (!r) return null;
-  const inFlight = singletonStartPromise ?? (singletonStartPromise = r.start());
+  const inFlight =
+    singletonStartPromise ??
+    (singletonStartPromise = r.start().then(() => {
+      warmUntil = Date.now() + warmUpMs;
+    }));
   try {
     await inFlight;
   } catch (e) {
@@ -403,10 +425,12 @@ export async function startOtlpReceiverOnce(): Promise<OtlpReceiverHandle | null
   return r;
 }
 
-export function resetOtlpReceiverForTests(): void {
+export function resetOtlpReceiverForTests(testWarmUpMs = 0): void {
   if (singleton) {
     void singleton.stop();
   }
   singleton = null;
   singletonStartPromise = null;
+  warmUpMs = testWarmUpMs;
+  warmUntil = 0;
 }

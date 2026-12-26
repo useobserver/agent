@@ -15,6 +15,7 @@
 // shape directly when they land.
 
 import { parsedConfigOf } from "./_validate.ts";
+import { DeadlineError, withDeadline } from "../deadline.ts";
 import { asPullSource, type Source, type SourceInstance } from "@observer/protocol";
 import type { AgentEnv, MetricDefinition, ProbeResult, ProbeSource, SourceType } from "../types.ts";
 import prometheus from "./prometheus.ts";
@@ -121,7 +122,19 @@ function configHash(sourceType: string, config: Record<string, unknown>): string
   }
 }
 
-export async function execute(metricDef: MetricDefinition, env: AgentEnv = {}): Promise<ProbeResult> {
+/**
+ * Longest a pull probe may take. Every source has its own timeout (60 s at
+ * most); this is the backstop for one that never settles, such as a database
+ * session that stops answering between two statements. Without it the check
+ * goes silent instead of reporting the failure.
+ */
+export const PROBE_DEADLINE_MS = 90_000;
+
+export async function execute(
+  metricDef: MetricDefinition,
+  env: AgentEnv = {},
+  deadlineMs: number = PROBE_DEADLINE_MS,
+): Promise<ProbeResult> {
   const ts = (): string => new Date().toISOString();
   const sourceType = metricDef?.source_type || "prometheus";
   const config: Record<string, unknown> =
@@ -164,7 +177,7 @@ export async function execute(metricDef: MetricDefinition, env: AgentEnv = {}): 
           metadata: { source_type: sourceType, error: validationError },
         };
       }
-      const promise = Promise.resolve(pushSource.init(config, env));
+      const promise = Promise.resolve(pushSource.init(parsedConfigOf(config), env));
       const created: PushEntry = { hash, promise };
       pushInstances.set(metricDef.id, created);
       entry = created;
@@ -237,13 +250,13 @@ export async function execute(metricDef: MetricDefinition, env: AgentEnv = {}): 
   // scheduler's recordOutcome surfaces the typed reason; nothing is
   // logged here.
   try {
-    return await source.execute(parsedConfigOf(config), env);
-  } catch {
+    return await withDeadline(source.execute(parsedConfigOf(config), env), deadlineMs, "probe");
+  } catch (e) {
     return {
       value: null,
       timestamp: ts(),
       status_hint: "no_data",
-      reason: "source_threw",
+      reason: e instanceof DeadlineError ? "ETIMEDOUT" : "source_threw",
       metadata: { source_type: sourceType },
     };
   }

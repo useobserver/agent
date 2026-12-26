@@ -5,7 +5,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 import dgram from "node:dgram";
 import net from "node:net";
 import { execute as tlsCert } from "../src/sources/tls_cert.ts";
-import { execute as dnsProbe } from "../src/sources/dns.ts";
+import { answerMatches, execute as dnsProbe } from "../src/sources/dns.ts";
 import ws from "../src/sources/websocket.ts";
 import http from "../src/sources/http.ts";
 
@@ -67,6 +67,16 @@ describe("dns", () => {
     } as never);
     expect(r.reason).toBeUndefined();
     expect(typeof r.value).toBe("number");
+  });
+
+  it("takes an expected IP address as a whole address", () => {
+    expect(answerMatches("203.0.113.10", "203.0.113.10")).toBe(true);
+    expect(answerMatches("203.0.113.10", "203.0.113.1")).toBe(false);
+    expect(answerMatches("2001:db8::1", "2001:0DB8:0:0:0:0:0:1")).toBe(true);
+    // The start of a network, a domain and a part of a text still match.
+    expect(answerMatches("203.0.113.10", "203.0.113.")).toBe(true);
+    expect(answerMatches("10 mail.example.com", "mail.example.com")).toBe(true);
+    expect(answerMatches("v=spf1 ip4:203.0.113.1 ~all", "203.0.113.1")).toBe(true);
   });
 
   it("stops at timeout_ms on a resolver that never answers", async () => {

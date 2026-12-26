@@ -128,11 +128,22 @@ function buildClient(config: CloudwatchConfig): CloudWatchClient {
  * response. CloudWatch orders timestamps newest-first by default
  * (ScanBy=TimestampDescending below), but we re-sort defensively
  * because some legacy SDK paths return ascending.
+ *
+ * A Sum or SampleCount of the period still running only counts what has
+ * happened so far: seconds into the period it reads far too low. For those the
+ * latest period that has ended wins, and the running one is only used when
+ * there is no other.
  */
-function pickLatestDatapoint(out: GetMetricDataCommandOutput): {
+function pickLatestDatapoint(
+  out: GetMetricDataCommandOutput,
+  config: Pick<CloudwatchConfig, "statistic" | "period_seconds">,
+  now: Date,
+): {
   value: number;
   timestamp: Date;
 } | null {
+  const counts = config.statistic === "Sum" || config.statistic === "SampleCount";
+  const running = (t: Date): boolean => counts && t.getTime() + config.period_seconds * 1000 > now.getTime();
   const results = out.MetricDataResults ?? [];
   if (results.length === 0) return null;
   const r = results[0]!;
@@ -145,7 +156,11 @@ function pickLatestDatapoint(out: GetMetricDataCommandOutput): {
     const t = timestamps[i];
     const v = values[i];
     if (!(t instanceof Date) || typeof v !== "number" || !Number.isFinite(v)) continue;
-    if (!best || t.getTime() > best.timestamp.getTime()) {
+    if (
+      !best ||
+      (running(best.timestamp) && !running(t)) ||
+      (running(best.timestamp) === running(t) && t.getTime() > best.timestamp.getTime())
+    ) {
       best = { value: v, timestamp: t };
     }
   }
@@ -207,9 +222,10 @@ export async function execute(config: CloudwatchConfig): Promise<ProbeResult> {
   const ts = (): string => new Date().toISOString();
   try {
     const client = buildClient(config);
-    const params = buildGetMetricDataParams(config, new Date());
+    const now = new Date();
+    const params = buildGetMetricDataParams(config, now);
     const out = await client.send(new GetMetricDataCommand(params));
-    const latest = pickLatestDatapoint(out);
+    const latest = pickLatestDatapoint(out, config, now);
     if (!latest) {
       return {
         value: null,
@@ -225,10 +241,17 @@ export async function execute(config: CloudwatchConfig): Promise<ProbeResult> {
         },
       };
     }
+    // Stamped with the reading time, not the datapoint's own. Observer uses a
+    // sample's timestamp to tell that the check still runs, and CloudWatch
+    // stamps a datapoint with the START of its period: a one-hour metric would
+    // read up to an hour old, so a healthy check showed as delayed, and a
+    // recovery right after a failed read was dropped as older than the failure.
+    // Old data is still caught: outside the lookback it is cloudwatch_no_data.
     return {
       value: latest.value,
-      timestamp: latest.timestamp.toISOString(),
+      timestamp: ts(),
       metadata: {
+        datapoint_at: latest.timestamp.toISOString(),
         region: config.region,
         namespace: config.namespace,
         metric_name: config.metric_name,
@@ -373,7 +396,10 @@ export async function listMetrics(
       nextToken = page.NextToken;
       // Stop after a few pages even if we haven't hit cap to keep
       // the API call count bounded.
-      if ((out.length + LIST_METRICS_PAGE_SIZE) > cap) break;
+      if ((out.length + LIST_METRICS_PAGE_SIZE) > cap) {
+        truncated = Boolean(nextToken);
+        break;
+      }
     } while (nextToken);
     return { ok: true, metrics: out, truncated };
   } catch (err) {

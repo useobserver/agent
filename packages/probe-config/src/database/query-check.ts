@@ -38,7 +38,8 @@ export type SqlDialect = "postgres" | "mysql";
 //     /* */ are comments; # is an operator.
 //   mysql: '...' and "..." are strings where backslash escapes; `...` is
 //     an identifier; # and "-- " are comments; /* */ does not nest;
-//     /*! ... */ is EXECUTED, so it is refused.
+//     /*! ... */ is EXECUTED, and so is /*M! ... */ on MariaDB, so both
+//     are refused.
 // Anything unterminated, or a comment form the engine could read as code,
 // is refused rather than guessed.
 // Not a discriminated union: apps/web compiles this without strictNullChecks,
@@ -83,8 +84,8 @@ function lexSql(sql: string, dialect: SqlDialect): Lexed {
       continue;
     }
     if (ch === "/" && next === "*") {
-      if (dialect === "mysql" && sql[i + 2] === "!") {
-        return { ok: false, code: "", reason: "MySQL executable comments (/*! */) are not allowed" };
+      if (dialect === "mysql" && (sql[i + 2] === "!" || (sql[i + 2] === "M" && sql[i + 3] === "!"))) {
+        return { ok: false, code: "", reason: "MySQL executable comments (/*! */ and /*M! */) are not allowed" };
       }
       // MySQL optimizer hints (/*+ ... */) are applied by the server. Most are
       // harmless, but SET_VAR and RESOURCE_GROUP change session limits, so a

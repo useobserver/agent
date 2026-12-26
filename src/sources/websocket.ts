@@ -12,8 +12,11 @@
 // measured with an application message.
 //
 // The connection is always closed and the timeout always cleared, on
-// every path, so probes can't leak sockets or hang.
+// every path. One case is out of close()'s reach: see handshakeAnswers.
 
+import { randomBytes } from "node:crypto";
+import net from "node:net";
+import tls from "node:tls";
 import type { ProbeResult, ProbeSource } from "../types.ts";
 import { WebsocketConfigSchema, type WebsocketConfig } from "@observer/probe-config";
 import { validateWithSchema } from "./_validate.ts";
@@ -146,6 +149,50 @@ function openProbe(
   });
 }
 
+// Bun (1.4) cannot give up a WebSocket whose handshake is still open: close()
+// and terminate() return, the connection stays until the server drops it. A
+// server that accepts and never answers would collect one more from this
+// agent on every run. So once a URL has timed out that way, the next runs
+// first ask for the handshake on a plain socket, which can be destroyed, and
+// open the WebSocket only when something comes back.
+const unanswered = new Set<string>();
+const MAX_UNANSWERED = 1_000;
+
+/** false only when the server took the connection and sent nothing in time. */
+function handshakeAnswers(config: WebsocketConfig, headers: Record<string, string>, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const url = new URL(config.url);
+    const secure = url.protocol === "wss:";
+    const host = url.hostname.replace(/^\[|\]$/g, "");
+    const port = Number(url.port) || (secure ? 443 : 80);
+    const lines = [
+      `GET ${url.pathname}${url.search} HTTP/1.1`,
+      `Host: ${url.host}`,
+      "Connection: Upgrade",
+      "Upgrade: websocket",
+      "Sec-WebSocket-Version: 13",
+      `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`,
+      ...(config.protocols?.length ? [`Sec-WebSocket-Protocol: ${config.protocols.join(", ")}`] : []),
+      ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
+    ];
+    if (lines.some((l) => /[\r\n]/.test(l))) return resolve(true); // the real attempt refuses it
+    const request = () => socket.write(`${lines.join("\r\n")}\r\n\r\n`);
+    const done = (answers: boolean) => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(answers);
+    };
+    const timer = setTimeout(() => done(false), timeoutMs);
+    const socket: net.Socket = secure
+      ? tls.connect({ host, port, servername: net.isIP(host) ? undefined : host }, request)
+      : net.connect({ host, port }, request);
+    socket.once("data", () => done(true));
+    // Refused, reset, bad certificate: the real attempt reports it.
+    socket.once("error", () => done(true));
+    socket.once("close", () => done(true));
+  });
+}
+
 export async function execute(config: WebsocketConfig): Promise<ProbeResult> {
   const ts = (): string => new Date().toISOString();
   const interpretation = config.interpretation ?? "handshake_latency";
@@ -165,7 +212,12 @@ export async function execute(config: WebsocketConfig): Promise<ProbeResult> {
     };
   }
 
-  const outcome = await openProbe(config, resolved.headers, resolved.secretValues);
+  const outcome: WsOutcome =
+    unanswered.has(config.url) && !(await handshakeAnswers(config, resolved.headers, config.timeout_ms ?? 10_000))
+      ? { status: "timeout" }
+      : await openProbe(config, resolved.headers, resolved.secretValues);
+  if (outcome.status !== "timeout" || outcome.handshakeMs !== undefined) unanswered.delete(config.url);
+  else if (unanswered.size < MAX_UNANSWERED) unanswered.add(config.url);
 
   const metadata: Record<string, unknown> = {
     interpretation,

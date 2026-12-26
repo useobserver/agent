@@ -84,7 +84,7 @@ docker run -v observer-agent-buffer:/data --env-file .env ghcr.io/useobserver/ag
   container being recreated, for example on upgrade. Without a volume on
   `/data` the queue is lost with the container.
 - **Tags.** `:1` is the latest 1.x release. Pin an exact version such as
-  `:1.9.0` if you want upgrades to be explicit. `latest` moves only on
+  `:1.9.1` if you want upgrades to be explicit. `latest` moves only on
   release tags. Each release on the Releases page also ships standalone
   binaries with a `SHA256SUMS.txt` checksum file (named `SHA256SUMS` before
   1.6.0).
@@ -490,7 +490,7 @@ development only.
 - **Standalone binary:** the compiled binary (`bun run build:binaries`) has
   no runtime dependency to fetch, so it runs on hosts that cannot reach a
   package registry. It honors the proxy and CA variables above in the same
-  way.
+  way. `observer-agent --version` prints its version and build, without a key.
 
 ## Debug dashboard
 
@@ -562,8 +562,10 @@ internet.
   the first 10 minutes after start while it has no definitions, and every
   5 minutes as a backstop (the only trigger against clouds that do not send
   a version).
-- **Checks.** Each definition runs on its own interval. A verdict is pushed
-  when the status changes or when its forced-push interval comes around.
+- **Checks.** Each definition runs on its own interval. A new or changed one
+  runs within 8 seconds; after that, checks are spread over the interval
+  instead of all running at the same moment. A verdict is pushed when the
+  status changes or when its forced-push interval comes around.
 - **Offline queue.** Pending pushes are held in a durable local SQLite
   queue (`bun:sqlite`) and drained with exponential backoff, so a short
   cloud outage never drops data.
@@ -667,7 +669,8 @@ strict-operator rules above and produces the final status.
 ```
 .
 ├── src/
-│   ├── index.ts          # Entry: heartbeat, drain loop, probe scheduler
+│   ├── index.ts          # Entry: heartbeat, drain loop, probe jobs
+│   ├── schedule.ts       # When each check runs, spread over its interval
 │   ├── sources/          # Probe runtimes + dispatch registry
 │   ├── prober/           # Managed-prober mode (Observer-operated outside-in checks)
 │   ├── evaluator.ts      # Pure threshold evaluation

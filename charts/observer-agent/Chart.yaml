@@ -4,9 +4,9 @@ description: Observer Agent. Runs your checks inside your network and sends the 
 type: application
 # Chart version: independent semver. Bump the patch version with every agent
 # release (together with appVersion) and on chart-only fixes.
-version: 0.1.6
+version: 0.1.7
 # The agent version (apps/agent/package.json). tests/chart-version.test.ts enforces it.
-appVersion: "1.9.0"
+appVersion: "1.9.1"
 kubeVersion: ">=1.29.0-0"
 home: https://use.observer
 sources:
@@ -29,8 +29,8 @@ annotations:
       url: https://github.com/useobserver/agent
   artifacthub.io/changes: |
     - kind: changed
-      description: Observer Agent 1.9.0 with OBSERVER_ secret names, a cloud metadata guard for HTTP checks and tighter database and Prometheus checks
+      description: Observer Agent 1.9.1 with safer redirects in HTTP checks, a memory fix for database checks, MariaDB support and checks spread over their interval
   artifacthub.io/images: |
     - name: agent
-      image: ghcr.io/useobserver/agent:1.9.0
+      image: ghcr.io/useobserver/agent:1.9.1
   artifacthub.io/containsSecurityUpdates: "true"

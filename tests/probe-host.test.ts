@@ -1,6 +1,6 @@
 // @ts-nocheck — Phase D follow-up: tighten test types per-file.
 import { describe, expect, it } from "bun:test";
-import { darwinUsedPct, execute, parseVmStat, validateConfig } from "../src/sources/host";
+import { cpuTotals, darwinUsedPct, execute, parseVmStat, validateConfig } from "../src/sources/host";
 
 // Host-metrics probe runtime. The agent produces these from the
 // host it runs on — no external target/credentials. Linux is first-class
@@ -8,6 +8,16 @@ import { darwinUsedPct, execute, parseVmStat, validateConfig } from "../src/sour
 // and return no_data with a typed reason otherwise. The probe never throws.
 
 const isLinux = process.platform === "linux";
+
+describe("cpuTotals", () => {
+  it("does not count the time of virtual machines twice", () => {
+    // user nice system idle iowait irq softirq steal guest guest_nice, where
+    // guest is part of user and guest_nice part of nice.
+    const line = "cpu  600 40 100 1000 50 0 10 0 500 40";
+    expect(cpuTotals(`${line}\ncpu0 1 1 1 1`)).toEqual({ idle: 1050, total: 1800 });
+    expect(cpuTotals("intr 1 2 3")).toBeNull();
+  });
+});
 
 describe("validateConfig", () => {
   it("requires a known metric", () => {

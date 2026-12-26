@@ -10,7 +10,7 @@
 
 import dns from "node:dns";
 import net from "node:net";
-import { classifyIp, parseIPv4, parseIPv6 } from "@observer/probe-config";
+import { classifyIp, OUTSIDE_IN_MAX_BODY_BYTES, parseIPv4, parseIPv6 } from "@observer/probe-config";
 import type { ProbeResult, ProbeSource } from "../types.ts";
 import { HttpConfigSchema, type HttpConfig } from "@observer/probe-config";
 import { validateWithSchema } from "./_validate.ts";
@@ -19,11 +19,42 @@ import { hasMtls, isCertExpiringSoon, loadMtlsMaterial, loadPemRef, type MtlsMat
 import { resolveHeaderRefs } from "./_header-refs.ts";
 import { classifyFetchError } from "./net-errors.ts";
 
-const BODY_PREVIEW_BYTES = 4096;
 // 10 MB cap on JSON bodies. Anything larger is almost certainly a
 // configuration mistake — extracting a single number out of a 10MB
 // payload defeats the purpose of a thresholded probe.
 const JSON_BODY_MAX_BYTES = 10 * 1024 * 1024;
+
+// How far into an answer body_match looks, here and on the managed probers.
+const BODY_MATCH_MAX_BYTES = OUTSIDE_IN_MAX_BODY_BYTES;
+
+/**
+ * Whether the answer contains `text` in its first megabyte. Reads no further
+ * than the text, so an answer that never ends is fine. It depends only on
+ * what was sent, never on how the network cut it into pieces.
+ */
+export async function bodyContains(res: Response, text: string): Promise<boolean> {
+  const reader = res.body?.getReader();
+  if (!reader) return "".includes(text);
+  const decoder = new TextDecoder();
+  let seen = "";
+  let bytes = 0;
+  try {
+    while (bytes < BODY_MATCH_MAX_BYTES) {
+      const { done, value } = await reader.read();
+      const from = Math.max(0, seen.length - text.length);
+      seen += done ? decoder.decode() : decoder.decode(value.subarray(0, BODY_MATCH_MAX_BYTES - bytes), { stream: true });
+      if (seen.includes(text, from)) return true;
+      if (done) return false;
+      bytes += value.byteLength;
+    }
+    return false;
+  } finally {
+    // Not awaited: a cancel that never settles must not hold the check.
+    void Promise.resolve()
+      .then(() => reader.cancel())
+      .catch(() => {});
+  }
+}
 
 const METADATA_HOSTNAMES = new Set(["metadata.google.internal", "metadata.goog"]);
 
@@ -248,6 +279,17 @@ export async function execute(config: HttpConfig): Promise<ProbeResult> {
         /* ignore */
       }
       const next = new URL(loc, currentUrl);
+      if (next.protocol !== "http:" && next.protocol !== "https:") {
+        // fetch also opens file:, data: and s3: URLs, so a redirect could
+        // otherwise read a file on this host.
+        return {
+          value: null,
+          timestamp: ts(),
+          status_hint: "no_data",
+          reason: "redirect_scheme_not_allowed",
+          metadata: { protocol: next.protocol },
+        };
+      }
       if (!metadataTargetsAllowed() && (await resolvesToMetadata(next.toString()))) {
         // A redirect into a metadata service is refused like a direct target.
         return { value: null, timestamp: ts(), status_hint: "no_data", reason: "target_not_allowed", metadata: {} };
@@ -288,9 +330,7 @@ export async function execute(config: HttpConfig): Promise<ProbeResult> {
     }
 
     // JSON path mode — value is extracted from the body. body_match
-    // still applies as a pre-check if both are configured, and is
-    // restricted to the same 4 KB preview window the default path
-    // uses (preserving the behavior advertised in the docs).
+    // still applies as a pre-check if both are configured.
     if (config.json_path) {
       const contentType = res.headers.get("content-type") ?? "";
       let body = "";
@@ -334,7 +374,7 @@ export async function execute(config: HttpConfig): Promise<ProbeResult> {
           };
         }
       }
-      if (config.body_match && !body.slice(0, BODY_PREVIEW_BYTES).includes(config.body_match)) {
+      if (config.body_match && !body.includes(config.body_match)) {
         return {
           value: null,
           timestamp: ts(),
@@ -370,26 +410,7 @@ export async function execute(config: HttpConfig): Promise<ProbeResult> {
     }
 
     if (config.body_match) {
-      const reader = res.body?.getReader();
-      let received = 0;
-      let buf = "";
-      const decoder = new TextDecoder();
-      if (reader) {
-        while (received < BODY_PREVIEW_BYTES) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += decoder.decode(value, { stream: true });
-          received += value.byteLength;
-        }
-        try {
-          await reader.cancel();
-        } catch {
-          /* ignore */
-        }
-      } else {
-        buf = await res.text();
-      }
-      if (!buf.includes(config.body_match)) {
+      if (!(await bodyContains(res, config.body_match))) {
         return {
           value: null,
           timestamp: ts(),

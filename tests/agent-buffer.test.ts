@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdtempSync, openSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBuffer } from "../src/buffer";
@@ -139,6 +139,61 @@ describe("corrupt buffer file recovery", () => {
     buf.enqueue({ metric_id: "m1", value: 7 });
     buf.close();
     buf = createBuffer(bufferPath);
+    expect(buf.size()).toBe(1);
+  });
+});
+
+describe("a buffer file damaged after its first pages", () => {
+  // Passes the check at open, fails on every statement after it.
+  function damage() {
+    buf = createBuffer(bufferPath);
+    for (let i = 0; i < 2000; i++) buf.enqueue({ metric_id: `m${i}`, pad: "x".repeat(100) });
+    buf.close();
+    const pages = Math.floor(statSync(bufferPath).size / 4096);
+    const fd = openSync(bufferPath, "r+");
+    for (let p = 3; p < pages; p += 2) writeSync(fd, Buffer.alloc(4096, 0xab), 0, 4096, p * 4096);
+    closeSync(fd);
+  }
+
+  for (const [name, first] of [
+    ["size", (b) => b.size()],
+    ["enqueue", (b) => b.enqueue({ metric_id: "new" })],
+    ["oldestAgeSeconds", (b) => b.oldestAgeSeconds()],
+    ["batches", (b) => [...b.batches(5000)]],
+  ]) {
+    it(`starts an empty one when ${name}() hits the damage`, () => {
+      damage();
+      const errSpy = spyOn(console, "error").mockImplementation(() => {});
+      try {
+        buf = createBuffer(bufferPath);
+        first(buf);
+        const before = buf.size();
+        expect(before).toBeLessThanOrEqual(1);
+        buf.enqueue({ metric_id: "after" });
+        expect(buf.size()).toBe(before + 1);
+        expect(errSpy.mock.calls.length).toBe(1);
+      } finally {
+        errSpy.mockRestore();
+      }
+      expect(readdirSync(tmpDir).filter((f) => /^buffer\.db\.corrupt-\d+$/.test(f))).toHaveLength(1);
+      // And it is a real file again: a restart keeps what is in it.
+      const left = buf.size();
+      buf.close();
+      buf = createBuffer(bufferPath);
+      expect(buf.size()).toBe(left);
+    });
+  }
+
+  it("does not let the ack of an old batch delete a new row", () => {
+    damage();
+    const errSpy = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      buf = createBuffer(bufferPath);
+      buf.enqueue({ metric_id: "new" });
+    } finally {
+      errSpy.mockRestore();
+    }
+    for (let id = 1; id <= 100; id++) buf.ack(id);
     expect(buf.size()).toBe(1);
   });
 });

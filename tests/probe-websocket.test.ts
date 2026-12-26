@@ -8,6 +8,7 @@
 //   raw_tcp         — accepts TCP, never speaks WebSocket (hangs the handshake)
 
 import { afterAll, describe, expect, it } from "bun:test";
+import net from "node:net";
 import ws from "../src/sources/websocket.ts";
 
 const servers: Array<{ stop: () => void }> = [];
@@ -125,6 +126,42 @@ describe("execute — handshake_latency", () => {
     expect(r.status_hint).toBeUndefined();
     expect(typeof r.value).toBe("number");
     expect(r.value as number).toBeGreaterThanOrEqual(0);
+  });
+
+  it("leaves at most one connection behind on a server that never answers, and sees it come back", async () => {
+    const echo = new URL(echoServer());
+    let silent = true;
+    let open = 0;
+    const front = net.createServer((client) => {
+      open++;
+      client.on("close", () => open--);
+      client.on("error", () => {});
+      if (silent) return void client.resume();
+      const up = net.connect(Number(echo.port), "localhost");
+      up.on("error", () => {});
+      client.pipe(up).pipe(client);
+    });
+    await new Promise<void>((resolve) => front.listen(0, "127.0.0.1", resolve));
+    const config = {
+      url: `ws://127.0.0.1:${(front.address() as net.AddressInfo).port}`,
+      interpretation: "handshake_latency",
+      ping_mode: "none",
+      timeout_ms: 100,
+    } as const;
+    try {
+      for (let i = 0; i < 6; i++) {
+        const r = await ws.execute(config);
+        expect(r.reason).toBe("ws_handshake_timeout");
+      }
+      await Bun.sleep(50);
+      expect(open).toBeLessThanOrEqual(1);
+      silent = false;
+      const r = await ws.execute({ ...config, timeout_ms: 5000 });
+      expect(r.status_hint).toBeUndefined();
+      expect(r.value).toBeGreaterThanOrEqual(0);
+    } finally {
+      front.close();
+    }
   });
 
   it("times out as ws_handshake_timeout against a non-WebSocket TCP server", async () => {

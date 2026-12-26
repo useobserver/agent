@@ -181,6 +181,8 @@ describe("checkDatabaseQuery — engine-aware quoting", () => {
     ["mysql", "SELECT `a'b` FROM t INTO OUTFILE '/tmp/x' -- `'"],
     ["mysql", "SELECT 1 # '\n, GET_LOCK('x',1) -- '"],
     ["mysql", "SELECT /*! 1; DROP TABLE t */ 1"],
+    ["mysql", "SELECT 7 /*M! INTO OUTFILE '/tmp/x' */"],
+    ["mysql", "SELECT 1 /*M!100100 + 41 */"],
     ["mysql", "SELECT * FROM t LOCK IN SHARE MODE"],
   ];
   for (const [kind, q] of refused) {

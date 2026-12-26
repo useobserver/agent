@@ -20,6 +20,10 @@ interface CreateBufferOptions {
 // empties in ~35 min after the cloud returns.
 const DEFAULT_BUFFER_MAX_ROWS = 200000;
 
+// After this many damaged files since the start the disk itself is suspect:
+// stay in memory instead of leaving one more file behind each time.
+const MAX_RECOVERIES = 3;
+
 // Resolve the eviction cap defensively: a non-numeric/empty BUFFER_MAX_ROWS
 // (Number("foo")=NaN, Number("")=0) must NOT disable eviction — that would let
 // the SQLite WAL grow until the disk fills. Prefer the explicit option, then
@@ -52,6 +56,41 @@ function errText(error: unknown): string {
   return `${code}${e instanceof Error ? e.message : String(error)}`;
 }
 
+// Move an unusable file (+ -wal/-shm siblings) aside, so the next open starts
+// with an empty one.
+function moveAside(bufferPath: string, error: unknown): void {
+  const quarantine = `${bufferPath}.corrupt-${Date.now()}`;
+  console.error(
+    `[buffer] ERROR: SQLite buffer at ${bufferPath} is corrupt (${errText(error)}). ` +
+      `Moving it aside to ${quarantine} and recreating an empty buffer. ` +
+      `Any samples buffered in the old file are lost.`,
+  );
+  for (const ext of ["", "-wal", "-shm"]) {
+    try {
+      renameSync(`${bufferPath}${ext}`, `${quarantine}${ext}`);
+    } catch {
+      /* sibling may not exist */
+    }
+  }
+}
+
+// No explicit index on id: `id INTEGER PRIMARY KEY` IS the rowid, so
+// the old idx_metric_buffer_id was redundant. Existing databases that
+// still carry it keep working — we just stop creating it.
+const CREATE_TABLE = `
+  CREATE TABLE IF NOT EXISTS metric_buffer (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  );
+`;
+
+function openInMemory(): Database {
+  const db = new Database(":memory:");
+  db.exec(CREATE_TABLE);
+  return db;
+}
+
 // Open the buffer database defensively. A garbage file often opens
 // fine and only fails on the first real statement, so the pragmas plus
 // a cheap post-open probe (SELECT count(*)) run inside the same guard.
@@ -71,6 +110,7 @@ function openDatabase(bufferPath: string): Database {
       // Cheap corruption probe — touches page 1 so a bad file fails
       // here, at open time, not on the first enqueue mid-flight.
       db.prepare("SELECT count(*) AS n FROM sqlite_master").get();
+      db.exec(CREATE_TABLE);
       return db;
     } catch (error) {
       try {
@@ -86,19 +126,7 @@ function openDatabase(bufferPath: string): Database {
     return attempt();
   } catch (openError) {
     if (isCorruptionError(openError)) {
-      const quarantine = `${bufferPath}.corrupt-${Date.now()}`;
-      console.error(
-        `[buffer] ERROR: SQLite buffer at ${bufferPath} is corrupt (${errText(openError)}). ` +
-          `Moving it aside to ${quarantine} and recreating an empty buffer. ` +
-          `Any samples buffered in the old file are lost.`,
-      );
-      for (const ext of ["", "-wal", "-shm"]) {
-        try {
-          renameSync(`${bufferPath}${ext}`, `${quarantine}${ext}`);
-        } catch {
-          /* sibling may not exist */
-        }
-      }
+      moveAside(bufferPath, openError);
       try {
         return attempt();
       } catch (retryError) {
@@ -106,61 +134,87 @@ function openDatabase(bufferPath: string): Database {
           `[buffer] ERROR: recreating the buffer at ${bufferPath} failed too (${errText(retryError)}). ` +
             `Falling back to a NON-PERSISTENT in-memory buffer — samples will not survive a restart.`,
         );
-        return new Database(":memory:");
+        return openInMemory();
       }
     }
     console.error(
       `[buffer] ERROR: cannot open SQLite buffer at ${bufferPath} (${errText(openError)}). ` +
         `Falling back to a NON-PERSISTENT in-memory buffer — samples will not survive a restart.`,
     );
-    return new Database(":memory:");
+    return openInMemory();
   }
 }
 
 export function createBuffer(bufferPath: string, { maxRows }: CreateBufferOptions = {}): BufferAccess {
   const cap = resolveBufferCap(maxRows, process.env.BUFFER_MAX_ROWS);
   console.log(`[buffer] eviction cap = ${cap} rows`);
-  const db = openDatabase(bufferPath);
 
-  // No explicit index on id: `id INTEGER PRIMARY KEY` IS the rowid, so
-  // the old idx_metric_buffer_id was redundant. Existing databases that
-  // still carry it keep working — we just stop creating it.
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS metric_buffer (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      payload TEXT NOT NULL,
-      created_at INTEGER NOT NULL DEFAULT (unixepoch())
+  // INSERT → COUNT → DELETE-oldest as one atomic unit so a crash
+  // between statements can't leave the buffer above cap or the count
+  // observed by a concurrent reader mid-eviction.
+  const connect = (db: Database) => {
+    const count = db.prepare("SELECT COUNT(*) AS n FROM metric_buffer");
+    const insert = db.prepare("INSERT INTO metric_buffer (payload) VALUES (?)");
+    const deleteOldest = db.prepare(
+      "DELETE FROM metric_buffer WHERE id IN (SELECT id FROM metric_buffer ORDER BY id ASC LIMIT ?)"
     );
-  `);
+    return {
+      db,
+      count,
+      selectBatch: db.prepare("SELECT id, payload FROM metric_buffer ORDER BY id ASC LIMIT ?"),
+      deleteById: db.prepare("DELETE FROM metric_buffer WHERE id = ?"),
+      oldest: db.prepare("SELECT created_at FROM metric_buffer ORDER BY id ASC LIMIT 1"),
+      enqueueTx: db.transaction((json: string): BufferEnqueueResult => {
+        insert.run(json);
+        const row = count.get() as { n: number };
+        if (row.n > cap) {
+          const overflow = row.n - cap;
+          deleteOldest.run(overflow);
+          return { dropped: overflow, size: cap };
+        }
+        return { dropped: 0, size: row.n };
+      }),
+    };
+  };
+  let conn = connect(openDatabase(bufferPath));
 
-  const stmtCount = db.prepare("SELECT COUNT(*) AS n FROM metric_buffer");
-  const stmtInsert = db.prepare("INSERT INTO metric_buffer (payload) VALUES (?)");
-  const stmtSelectBatch = db.prepare("SELECT id, payload FROM metric_buffer ORDER BY id ASC LIMIT ?");
-  const stmtDeleteById = db.prepare("DELETE FROM metric_buffer WHERE id = ?");
-  const stmtDeleteOldest = db.prepare(
-    "DELETE FROM metric_buffer WHERE id IN (SELECT id FROM metric_buffer ORDER BY id ASC LIMIT ?)"
-  );
-  const stmtOldest = db.prepare("SELECT created_at FROM metric_buffer ORDER BY id ASC LIMIT 1");
+  // Damage further into the file (a power cut, a failing disk) passes the
+  // check at open and fails on every statement after it. Without this the
+  // agent would send neither samples nor heartbeats until someone deletes
+  // the file by hand, restarts included.
+  let recoveries = 0;
+  function run<T>(fn: (c: typeof conn) => T): T {
+    try {
+      return fn(conn);
+    } catch (error) {
+      if (closed || !isCorruptionError(error)) throw error;
+      recoveries += 1;
+      try {
+        conn.db.close();
+      } catch {
+        /* already unusable */
+      }
+      moveAside(bufferPath, error);
+      if (recoveries > MAX_RECOVERIES) {
+        console.error(
+          `[buffer] ERROR: the buffer at ${bufferPath} was damaged ${recoveries} times since the start. ` +
+            `Falling back to a NON-PERSISTENT in-memory buffer — samples will not survive a restart.`,
+        );
+      }
+      const db = recoveries > MAX_RECOVERIES ? openInMemory() : openDatabase(bufferPath);
+      // Ids go on above the old ones: a batch read from the old file may still
+      // be on its way, and acking it must not delete new rows.
+      db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('metric_buffer', ?)").run(Date.now());
+      conn = connect(db);
+      return fn(conn);
+    }
+  }
 
   // Post-close guard: a closed buffer must never resurrect the DB or
   // throw on a late call — enqueue drops (warn once), reads report
   // empty, batches yields nothing, ack no-ops, close is idempotent.
   let closed = false;
   let warnedClosedEnqueue = false;
-
-  // INSERT → COUNT → DELETE-oldest as one atomic unit so a crash
-  // between statements can't leave the buffer above cap or the count
-  // observed by a concurrent reader mid-eviction.
-  const enqueueTx = db.transaction((json: string): BufferEnqueueResult => {
-    stmtInsert.run(json);
-    const row = stmtCount.get() as { n: number };
-    if (row.n > cap) {
-      const overflow = row.n - cap;
-      stmtDeleteOldest.run(overflow);
-      return { dropped: overflow, size: cap };
-    }
-    return { dropped: 0, size: row.n };
-  });
 
   function enqueue(payload: unknown): BufferEnqueueResult {
     if (closed) {
@@ -170,17 +224,18 @@ export function createBuffer(bufferPath: string, { maxRows }: CreateBufferOption
       }
       return { dropped: 1, size: 0 };
     }
-    return enqueueTx(JSON.stringify(payload));
+    const json = JSON.stringify(payload);
+    return run((c) => c.enqueueTx(json));
   }
 
   function size(): number {
     if (closed) return 0;
-    return (stmtCount.get() as { n: number }).n;
+    return run((c) => c.count.get() as { n: number }).n;
   }
 
   function oldestAgeSeconds(): number {
     if (closed) return 0;
-    const row = stmtOldest.get() as { created_at: number } | null;
+    const row = run((c) => c.oldest.get() as { created_at: number } | null);
     if (!row) return 0;
     const nowSec = Math.floor(Date.now() / 1000);
     return Math.max(0, nowSec - row.created_at);
@@ -188,7 +243,7 @@ export function createBuffer(bufferPath: string, { maxRows }: CreateBufferOption
 
   function* batches(batchSize: number = 50): Generator<BufferRow[], void, unknown> {
     while (!closed) {
-      const rows = stmtSelectBatch.all(batchSize) as BufferRow[];
+      const rows = run((c) => c.selectBatch.all(batchSize) as BufferRow[]);
       if (rows.length === 0) return;
       yield rows;
     }
@@ -196,13 +251,13 @@ export function createBuffer(bufferPath: string, { maxRows }: CreateBufferOption
 
   function ack(id: number): void {
     if (closed) return;
-    stmtDeleteById.run(id);
+    run((c) => c.deleteById.run(id));
   }
 
   function close(): void {
     if (closed) return;
     closed = true;
-    db.close();
+    conn.db.close();
   }
 
   return { enqueue, size, oldestAgeSeconds, batches, ack, close, MAX_ROWS: cap };

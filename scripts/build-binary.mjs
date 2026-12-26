@@ -18,8 +18,13 @@
 //   bun run build:binary             # current host only (auto-detect)
 //   bun run build:binary --target X  # specific target (e.g. bun-linux-arm64)
 //   bun run build:binaries           # all five targets
+//   ... --outdir DIR                 # somewhere else than dist/
 //
 // Output: apps/agent/dist/observer-agent-<os>-<arch>[.exe]
+//
+// Each binary has its build facts compiled in (channel, commit, source hash),
+// which `--version` prints and every heartbeat reports. Only the public repo's
+// CI builds channel "official"; every other build says "source".
 //
 // Runtime flags can be forwarded to the embedded Bun runtime via the
 // BUN_OPTIONS env var on the target host (see Bun docs link above).
@@ -27,6 +32,7 @@
 import { mkdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { computeSourceHash } from "../src/build-info.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const AGENT_ROOT = resolve(HERE, "..");
@@ -54,23 +60,40 @@ function detectHostTarget() {
 
 function parseArgs(argv) {
   const args = argv.slice(2);
-  const flags = { all: false, target: null };
+  const flags = { all: false, target: null, outdir: DIST };
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--all") flags.all = true;
     else if (args[i] === "--target") flags.target = args[++i];
+    else if (args[i] === "--outdir") flags.outdir = resolve(args[++i]);
   }
   return flags;
 }
 
-async function buildOne(target, outFilename) {
-  const outPath = join(DIST, outFilename);
-  console.log(`▸ ${target} → ${outFilename}`);
+const OFFICIAL_REPO = "useobserver/agent";
+
+/** The facts to compile in: an AgentBuildInfo (src/build-info.ts). */
+export function buildInfo(env = process.env) {
+  const official = env.GITHUB_ACTIONS === "true" && env.GITHUB_REPOSITORY === OFFICIAL_REPO;
+  // The commit that is checked out, not GITHUB_SHA: a manual run of the release
+  // workflow can build another ref than the one it was started from.
+  const head = official ? Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: AGENT_ROOT }) : null;
+  return {
+    channel: official ? "official" : "source",
+    commit: head?.success ? head.stdout.toString().trim() : null,
+    source_hash: computeSourceHash(join(AGENT_ROOT, "src")),
+  };
+}
+
+async function buildOne(target, outPath, info) {
+  console.log(`▸ ${target} → ${outPath}`);
   const args = [
     "build",
     "--compile",
     "--minify",
     "--sourcemap=none",
     `--target=${target}`,
+    // A string literal holding JSON, read by getBuildInfo().
+    `--define=__AGENT_BUILD_INFO__=${JSON.stringify(JSON.stringify(info))}`,
     ENTRY,
     `--outfile=${outPath}`,
   ];
@@ -87,8 +110,9 @@ async function buildOne(target, outFilename) {
 
 async function main() {
   const flags = parseArgs(process.argv);
-  rmSync(DIST, { recursive: true, force: true });
-  mkdirSync(DIST, { recursive: true });
+  // Only our own dist/ is emptied, never a folder somebody named.
+  if (flags.outdir === DIST) rmSync(DIST, { recursive: true, force: true });
+  mkdirSync(flags.outdir, { recursive: true });
 
   let queue = TARGETS;
   if (!flags.all) {
@@ -101,14 +125,18 @@ async function main() {
     }
   }
 
+  const info = buildInfo();
+  console.log(`Build info: ${JSON.stringify(info)}`);
   for (const t of queue) {
-    await buildOne(t.target, t.out);
+    await buildOne(t.target, join(flags.outdir, t.out), info);
   }
 
-  console.log(`\nDone. Artifacts in ${DIST}`);
+  console.log(`\nDone. Artifacts in ${flags.outdir}`);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}

@@ -25,6 +25,8 @@ import {
   type AgentJobsClaimResponse,
 } from "@observer/protocol";
 
+import { withDeadline } from "../deadline.ts";
+
 export type JobHandler = (job: AgentJob) => Promise<AgentJobResultBody>;
 
 export const DEFAULT_POLL_MS = 5_000;
@@ -36,12 +38,16 @@ export const BUSY_POLL_MS = 1_000;
 export const MAX_ERROR_BACKOFF_MS = 60_000;
 export const UNSUPPORTED_RECHECK_MS = 5 * 60_000;
 export const MAX_JOBS_PER_POLL = 5;
+// The next poll waits for every job of this one, so a job that never settles
+// (an AWS call on a dead connection) would stop all later jobs until a restart.
+export const JOB_DEADLINE_MS = 60_000;
 
 export interface JobRunnerDeps {
   cloudFetch: (path: string, init?: RequestInit) => Promise<Response>;
   handlers: Record<string, JobHandler>;
   log: (level: "INFO" | "WARN" | "ERROR", message: string) => void;
   verbose?: boolean;
+  jobDeadlineMs?: number;
   /** Called once when support is first known (true) or ruled out (false). */
   onSupportChange?: (supported: boolean) => void;
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -107,7 +113,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     }
     let body: AgentJobResultBody;
     try {
-      body = await handler(job);
+      body = await withDeadline(handler(job), deps.jobDeadlineMs ?? JOB_DEADLINE_MS, "job");
     } catch (e) {
       const code = sanitizeReasonCode((e as { code?: unknown })?.code, "agent_error");
       body = { ok: false, error: code };

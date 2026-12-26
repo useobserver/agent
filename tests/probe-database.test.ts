@@ -19,13 +19,20 @@ function makeFakePostgres() {
     const sql = (..._args: unknown[]) => {
       throw new Error("tagged-template path not used in tests");
     };
-    (sql as unknown as { unsafe: (q: string, a?: unknown, o?: unknown) => Promise<unknown> }).unsafe = async (
+    (sql as unknown as { unsafe: (q: string, a?: unknown, o?: unknown) => Promise<unknown> }).unsafe = (
       q: string,
       _args?: unknown,
       opts?: unknown,
     ) => {
       pgUnsafeOpts.push(opts);
-      return pgQueryImpl(q);
+      return {
+        // Lazy like postgres.js: awaited it runs the query, .cursor(n) reads n rows at a time.
+        then: (ok: (v: unknown) => unknown, no: (e: unknown) => unknown) => pgQueryImpl(q).then(ok, no),
+        async *cursor(n: number) {
+          const rows = (await pgQueryImpl(q)) as unknown[];
+          for (let i = 0; i < rows.length; i += n) yield rows.slice(i, i + n);
+        },
+      } as unknown as Promise<unknown>;
     };
     (sql as unknown as { begin: (o: string, fn: (tx: unknown) => unknown) => Promise<unknown> }).begin = async (
       o: string,
@@ -50,6 +57,9 @@ mock.module("postgres", () => ({
 let myQueryImpl: (sql: string) => Promise<[unknown[], unknown]> = async () => [[], []];
 const myEnds: number[] = [];
 const mySessionStmts: string[] = [];
+let mySessionImpl: (sql: string) => unknown = () => {};
+let myReleased = 0;
+let myDestroyed = 0;
 
 function makeFakeMysql() {
   return {
@@ -60,11 +70,17 @@ function makeFakeMysql() {
             async query(sqlStmt: string) {
               if (/^(SET SESSION|START TRANSACTION|ROLLBACK)/i.test(sqlStmt)) {
                 mySessionStmts.push(sqlStmt);
+                await mySessionImpl(sqlStmt);
                 return [[], []];
               }
               return await myQueryImpl(sqlStmt);
             },
-            release() {},
+            release() {
+              myReleased++;
+            },
+            destroy() {
+              myDestroyed++;
+            },
           };
         },
         async end() {
@@ -88,6 +104,9 @@ beforeEach(() => {
   resetDatabaseClientCachesForTests();
   pgQueryImpl = async () => [];
   myQueryImpl = async () => [[], []];
+  mySessionImpl = () => {};
+  myReleased = 0;
+  myDestroyed = 0;
   pgEnds.length = 0;
   myEnds.length = 0;
   mySessionStmts.length = 0;
@@ -304,6 +323,55 @@ describe("execute — mysql", () => {
     await dbSource.execute(myConfig);
     expect(mySessionStmts.length).toBeGreaterThanOrEqual(1);
     expect(mySessionStmts[0]).toMatch(/SET SESSION MAX_EXECUTION_TIME = 5000/);
+  });
+
+  it("asks the server for two rows at most", async () => {
+    myQueryImpl = async () => [[{ result: 1 }, { result: 2 }], []];
+    const r = await dbSource.execute(myConfig);
+    expect(r.reason).toBe("db_multi_row");
+    expect(mySessionStmts).toContain("SET SESSION sql_select_limit = 2");
+  });
+
+  it("gives a connection back to nobody when a session statement never answers", async () => {
+    mySessionImpl = (sql) => (/START TRANSACTION/.test(sql) ? new Promise(() => {}) : undefined);
+    const r = await dbSource.execute({ ...myConfig, statement_timeout_ms: 100 });
+    expect(r.reason).toBe("db_timeout");
+    expect(myDestroyed).toBe(1);
+    expect(myReleased).toBe(0);
+  });
+
+  it("works on MariaDB, which has max_statement_time in seconds instead", async () => {
+    mySessionStmts.length = 0;
+    // The error of MariaDB 10.11.
+    mySessionImpl = (sql) => {
+      if (!/MAX_EXECUTION_TIME/.test(sql)) return;
+      throw Object.assign(new Error("Unknown system variable 'MAX_EXECUTION_TIME'"), {
+        code: "ER_UNKNOWN_SYSTEM_VARIABLE",
+        errno: 1193,
+      });
+    };
+    myQueryImpl = async () => [[{ result: 42 }], []];
+    const r = await dbSource.execute({ ...myConfig, statement_timeout_ms: 1500 });
+    expect(r.value).toBe(42);
+    expect(mySessionStmts).toContain("SET SESSION max_statement_time = 1.5");
+
+    myQueryImpl = async () => {
+      throw Object.assign(new Error("Query execution was interrupted"), { errno: 1969 });
+    };
+    expect((await dbSource.execute(myConfig)).reason).toBe("db_timeout");
+  });
+
+  it("does not run the query when the time limit cannot be set", async () => {
+    let ran = false;
+    mySessionImpl = (sql) => {
+      if (/max_/i.test(sql)) throw Object.assign(new Error("no"), { errno: 1227 });
+    };
+    myQueryImpl = async () => {
+      ran = true;
+      return [[{ result: 1 }], []];
+    };
+    expect((await dbSource.execute(myConfig)).status_hint).toBe("no_data");
+    expect(ran).toBe(false);
   });
 
   it("maps ER_QUERY_TIMEOUT to db_timeout", async () => {

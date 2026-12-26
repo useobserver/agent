@@ -82,6 +82,18 @@ function getClient(dsn: string, statementTimeoutMs: number): Redis {
   return client;
 }
 
+function dropClient(dsn: string, statementTimeoutMs: number): void {
+  const key = cacheKey(dsn, statementTimeoutMs);
+  const client = cache.get(key);
+  cache.delete(key);
+  try {
+    // disconnect(), not quit(): QUIT would wait for an answer on the same socket.
+    client?.disconnect();
+  } catch {
+    /* best-effort */
+  }
+}
+
 /**
  * With lazyConnect and no offline queue, ioredis rejects a command issued
  * before the stream is writable. Wait (bounded) until the client is ready.
@@ -190,7 +202,12 @@ export async function runQuery(
     const raw = await client.call(check.command, ...(check.args ?? []));
     return coerceNumeric(raw);
   } catch (err) {
-    return classifyRedisError(err);
+    const failure = classifyRedisError(err);
+    // No answer in time can mean the server behind this connection is gone (a
+    // failover, a dropped NAT entry). The client would keep using the dead
+    // socket for many minutes, so the next run opens a new one.
+    if (failure.reason === "db_timeout") dropClient(dsn, statementTimeoutMs);
+    return failure;
   }
 }
 

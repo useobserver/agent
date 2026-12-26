@@ -107,6 +107,36 @@ function getClient(dsn: string, statementTimeoutMs: number): ReturnType<typeof p
   return client;
 }
 
+function dropClient(dsn: string, statementTimeoutMs: number): void {
+  const key = cacheKey(dsn, statementTimeoutMs);
+  const client = cache.get(key);
+  cache.delete(key);
+  try {
+    void client?.end({ timeout: 1 }).catch(() => {
+      /* fire-and-forget close; a late rejection must not surface */
+    });
+  } catch {
+    /* best-effort */
+  }
+}
+
+// postgres.js names its own connection failures; the network ones keep their
+// system code.
+const CONNECTION_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EPIPE",
+  "ETIMEDOUT",
+  "CONNECT_TIMEOUT",
+  "CONNECTION_CLOSED",
+  "CONNECTION_DESTROYED",
+  "CONNECTION_ENDED",
+]);
+
 export async function runQuery(
   dsn: string,
   query: string,
@@ -152,7 +182,11 @@ export async function runQuery(
     const limitMs = Math.trunc(statementTimeoutMs);
     const queryPromise = sql.begin("read only", async (tx) => {
       await tx.unsafe(`SET LOCAL statement_timeout = ${limitMs}`, [], extendedProtocol);
-      return tx.unsafe(query, [], extendedProtocol);
+      // Two rows are enough to know there is more than one. Without the cursor
+      // the driver loads every row first, and a query without a LIMIT on a big
+      // table takes the agent's memory with it.
+      for await (const rows of tx.unsafe(query, [], extendedProtocol).cursor(2)) return rows;
+      return [];
     }) as unknown as Promise<Array<Record<string, unknown>>>;
     const timedOut = Symbol("timeout");
     const raced = await Promise.race([
@@ -165,6 +199,9 @@ export async function runQuery(
       Promise.resolve(queryPromise).catch(() => {
         /* abandoned after client-side deadline */
       });
+      // The abandoned query keeps its connection, and two of those would use up
+      // the pool. The next run starts on a fresh client.
+      dropClient(dsn, statementTimeoutMs);
       return { ok: false, reason: "db_timeout" };
     }
     const rows = raced as Array<Record<string, unknown>>;
@@ -172,7 +209,7 @@ export async function runQuery(
       return { ok: false, reason: "db_empty_result" };
     }
     if (rows.length > 1) {
-      return { ok: false, reason: "db_multi_row", detail: `query returned ${rows.length} rows` };
+      return { ok: false, reason: "db_multi_row", detail: "query returned more than one row" };
     }
     const row = rows[0]!;
     const cols = Object.keys(row);
@@ -232,7 +269,7 @@ function classifyPgError(err: unknown): PgQueryFailure {
   if (code.startsWith("42")) return { ok: false, reason: "db_syntax_error" };
   if (code.startsWith("28")) return { ok: false, reason: "db_auth_failed" };
   if (code.startsWith("08") || e?.name === "AggregateError") return { ok: false, reason: "db_connection_failed" };
-  if (code === "ECONNREFUSED" || code === "ENOTFOUND" || code === "ETIMEDOUT") {
+  if (CONNECTION_CODES.has(code)) {
     return { ok: false, reason: "db_connection_failed" };
   }
   return { ok: false, reason: "db_error" };

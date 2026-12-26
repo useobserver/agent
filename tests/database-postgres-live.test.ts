@@ -30,6 +30,15 @@ describe.skipIf(!usable)("postgres source (live)", () => {
     expect(await runQuery(url, "SELECT true", 5000)).toMatchObject({ ok: true, value: 1 });
   });
 
+  it("reads two rows at most, however many the query returns", async () => {
+    const before = process.memoryUsage().rss;
+    const r = await runQuery(url, "SELECT repeat('x', 100) || i AS v FROM generate_series(1, 2000000) i", 30_000);
+    expect(r).toMatchObject({ ok: false, reason: "db_multi_row" });
+    expect(process.memoryUsage().rss - before).toBeLessThan(100_000_000);
+    expect(await runQuery(url, "SELECT 1 WHERE false", 5000)).toEqual({ ok: false, reason: "db_empty_result" });
+    expect(await runQuery(url, "SELECT count(*) FROM generate_series(1, 5000);", 5000)).toMatchObject({ value: 5000 });
+  });
+
   it("runs exactly one statement, so COMMIT cannot end the read-only transaction", async () => {
     expect(await runQuery(url, "SELECT 1; SELECT 2", 5000)).toMatchObject({ ok: false });
     expect(await runQuery(url, `SELECT 1; COMMIT; CREATE TABLE ${table} (x int)`, 5000)).toMatchObject({ ok: false });

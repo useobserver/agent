@@ -156,19 +156,20 @@ export async function execute(config: LokiConfig, _env: AgentEnv = {}): Promise<
       if (!Number.isFinite(num)) {
         return { value: null, timestamp: ts(), status_hint: "no_data", reason: "loki_no_data", metadata: meta };
       }
-      return { value: num, timestamp: new Date(parseFloat(value[0]) * 1000).toISOString(), metadata: meta };
+      return { value: num, timestamp: ts(), metadata: meta };
     }
 
-    // "scalar": result is [ts, "n"]. Use Loki's timestamp (the data
-    // collection time), not the probe's execution time, to match the
-    // vector path and keep history aligned.
+    // "scalar": result is [ts, "n"]. Loki's own timestamp is not used, here or
+    // for a vector: it is the moment it ran the query, on ITS clock. Values and
+    // no_data must be dated by one clock (the agent's), or a server running a
+    // few minutes behind makes a recovery look older than the failure before it.
     if (resultType === "scalar" && Array.isArray(result) && result.length === 2) {
       const scalar = result as [number, string];
       const num = parseFloat(String(scalar[1]));
       if (!Number.isFinite(num)) {
         return { value: null, timestamp: ts(), status_hint: "no_data", reason: "loki_no_data", metadata: meta };
       }
-      return { value: num, timestamp: new Date(parseFloat(String(scalar[0])) * 1000).toISOString(), metadata: meta };
+      return { value: num, timestamp: ts(), metadata: meta };
     }
 
     // matrix or anything unexpected from an instant query.

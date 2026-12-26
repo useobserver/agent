@@ -2,7 +2,7 @@
 
 import dnsModule from "node:dns";
 import type { ProbeResult, ProbeSource } from "../types.ts";
-import { DnsConfigSchema, type DnsConfig } from "@observer/probe-config";
+import { DnsConfigSchema, parseIPv4, parseIPv6, type DnsConfig } from "@observer/probe-config";
 import { validateWithSchema } from "./_validate.ts";
 import { classifyNetError } from "./net-errors.ts";
 
@@ -96,7 +96,7 @@ export async function execute(config: DnsConfig): Promise<ProbeResult> {
       // a separate record, so for TXT also match against the strings joined
       // in order.
       const matched =
-        flat.some((v) => v.includes(config.expected_value!)) ||
+        flat.some((v) => answerMatches(v, config.expected_value!)) ||
         (recordType === "TXT" && flat.join("").includes(config.expected_value!));
       if (!matched) {
         return {
@@ -121,6 +121,21 @@ export async function execute(config: DnsConfig): Promise<ProbeResult> {
       ...(n.raw && n.raw !== n.reason ? { metadata: { error_code: n.raw } } : {}),
     };
   }
+}
+
+// A whole IP address has to be that address: as a piece of text 203.0.113.1 is
+// also in 203.0.113.10. Anything else (part of a TXT record, a domain, the
+// start of a network) matches as a part of the answer.
+export function answerMatches(answer: string, expected: string): boolean {
+  const want = ipBytes(expected);
+  const got = want && ipBytes(answer);
+  if (want && got) return want === got;
+  return answer.includes(expected);
+}
+
+function ipBytes(s: string): string | null {
+  const t = s.trim();
+  return (t.includes(":") ? parseIPv6(t) : parseIPv4(t))?.join(".") ?? null;
 }
 
 const source: ProbeSource<DnsConfig> = { execute, validateConfig };

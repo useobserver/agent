@@ -150,6 +150,25 @@ describe("createProber loop", () => {
     expect(p.state()).toMatchObject({ refused: true, checks: 0, queued: 0 });
   });
 
+  it("runs again when the location is corrected and its checks did not change", async () => {
+    let location = "eu-central";
+    const fetchFn = (async (_url: string, init?: RequestInit) => {
+      const version = location === "eu-central" ? "v1" : "v2";
+      if (new Headers(init?.headers).get("if-none-match") === "v1" && version === "v1") {
+        return new Response(null, { status: 304 });
+      }
+      return new Response(JSON.stringify({ location, version, checks: [check()] }));
+    }) as unknown as typeof fetch;
+    const p = createProber(cfg({ expectedLocation: "eu-central" }), deps, { fetch: fetchFn, random: () => 0, log: () => {} });
+    await p.refreshOnce();
+    location = "us-east";
+    await p.refreshOnce();
+    expect(p.state()).toMatchObject({ refused: true, checks: 0 });
+    location = "eu-central";
+    await p.refreshOnce();
+    expect(p.state()).toMatchObject({ refused: false, checks: 1 });
+  });
+
   it("keeps results and backs off on 5xx; drops a batch on a permanent 4xx", async () => {
     const cloud = mockCloud([check()]);
     let t = 0;
@@ -162,8 +181,32 @@ describe("createProber loop", () => {
     await p.flushOnce(); // still backing off: no second POST
     expect(cloud.calls.filter((c) => c.url.endsWith("/results")).length).toBe(1);
     t += 61_000;
+    cloud.setResultsStatus(404); // an ingress without a route, not the results endpoint
+    await p.flushOnce();
+    expect(p.state().queued).toBe(1);
+    t += 61_000;
     cloud.setResultsStatus(400);
     await p.flushOnce();
+    expect(p.state().queued).toBe(0);
+  });
+
+  it("drops the result of a check that was edited while it ran", async () => {
+    let current = check();
+    let version = "v1";
+    const fetchFn = (async () =>
+      new Response(JSON.stringify({ location: "eu-central", version, checks: [current] }), {
+        headers: { "x-observer-prober-checks-version": version },
+      })) as unknown as typeof fetch;
+    let answer: () => void = () => {};
+    const slow = { ...deps, resolve: () => new Promise((r) => (answer = () => r({ v4: [], v6: [] }))) } as typeof deps;
+    const p = createProber(cfg(), slow, { fetch: fetchFn, random: () => 0, log: () => {} });
+    await p.refreshOnce();
+    const run = p.runDue();
+    current = { ...current, unhealthy_value: 1234 };
+    version = "v2";
+    await p.refreshOnce();
+    answer();
+    await run;
     expect(p.state().queued).toBe(0);
   });
 

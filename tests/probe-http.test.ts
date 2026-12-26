@@ -1,5 +1,9 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { execute, validateConfig } from "../src/sources/http";
 
 // HTTP probe runtime.
@@ -84,6 +88,42 @@ describe("execute — success and failure shapes", () => {
     const r = await execute({ url: `${baseUrl}/body`, body_match: "goodbye" });
     expect(r.status_hint).toBe("no_data");
     expect(r.reason).toBe("body_mismatch");
+  });
+
+  it("body_match does not depend on how the answer is cut into pieces", async () => {
+    // The text sits 10 KB into the page: found when the page came as one
+    // piece, missed when a proxy sent it in small ones.
+    const page = `<head>${"x".repeat(10_000)}</head><body>All systems go</body>`;
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        if (new URL(req.url).pathname === "/whole") return new Response(page);
+        const size = Number(new URL(req.url).searchParams.get("size"));
+        return new Response(
+          new ReadableStream({
+            async start(c) {
+              for (let i = 0; i < page.length; i += size) {
+                c.enqueue(new TextEncoder().encode(page.slice(i, i + size)));
+                await Bun.sleep(1);
+              }
+              // Never closed: an answer that goes on for ever is still read.
+              if (size !== 1_000) c.close();
+            },
+          }),
+        );
+      },
+    });
+    try {
+      const url = `http://127.0.0.1:${server.port}`;
+      for (const path of ["/whole", "/cut?size=1000", "/cut?size=1003"]) {
+        const r = await execute({ url: `${url}${path}`, body_match: "All systems go", timeout_ms: 5_000 });
+        expect(`${path} ${r.reason ?? "ok"}`).toBe(`${path} ok`);
+      }
+      const r = await execute({ url: `${url}/cut?size=1003`, body_match: "All systems down", timeout_ms: 5_000 });
+      expect(r.reason).toBe("body_mismatch");
+    } finally {
+      server.stop(true);
+    }
   });
 
   it("slow endpoint trips the timeout and returns no_data", async () => {
@@ -175,6 +215,40 @@ describe("http source: metadata targets", () => {
     expect(await resolvesToMetadata("http://internal.example.com/", async () => [{ address: "10.0.0.5" }])).toBe(false);
     expect(await resolvesToMetadata("http://gone.example.com/", async () => { throw new Error("ENOTFOUND"); })).toBe(false);
   });
+  it("never follows a redirect to something other than http(s)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "obs-http-redirect-"));
+    const file = join(dir, "local.json");
+    writeFileSync(file, JSON.stringify({ v: 4242, note: "local only" }));
+    let location = "";
+    const redirecting = createServer((_req, res) => {
+      res.writeHead(302, { location });
+      res.end();
+    });
+    await new Promise((resolve) => redirecting.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${redirecting.address().port}/`;
+    try {
+      for (const [target, protocol] of [
+        [pathToFileURL(file).href, "file:"],
+        ['data:application/json,{"v":7}', "data:"],
+        ["s3://bucket/key", "s3:"],
+      ]) {
+        location = target;
+        for (const extra of [{ json_path: "$.v" }, { body_match: "local only" }, {}]) {
+          const r = await execute({ url, method: "GET", expected_status: 200, ...extra });
+          expect(r).toMatchObject({
+            value: null,
+            status_hint: "no_data",
+            reason: "redirect_scheme_not_allowed",
+            metadata: { protocol },
+          });
+        }
+      }
+    } finally {
+      await new Promise((resolve) => redirecting.close(resolve));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("refuses a redirect hop to a mapped metadata address", async () => {
     const { execute: run } = await import("../src/sources/http.ts");
     const srv = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response(null, { status: 302, headers: { location: "http://[::ffff:a9fe:a9fe]/latest/meta-data/" } }) });

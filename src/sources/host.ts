@@ -35,10 +35,16 @@ function noData(reason: string, metadata?: Record<string, unknown>): ProbeResult
 
 // --- CPU: aggregate /proc/stat cpu line, delta busy/total over a window ---
 async function readCpuTotals(): Promise<{ idle: number; total: number } | null> {
-  const txt = await readFile("/proc/stat", "utf8");
-  const line = txt.split("\n").find((l) => l.startsWith("cpu "));
+  return cpuTotals(await readFile("/proc/stat", "utf8"));
+}
+
+export function cpuTotals(stat: string): { idle: number; total: number } | null {
+  const line = stat.split("\n").find((l) => l.startsWith("cpu "));
   if (!line) return null;
-  const parts = line.trim().split(/\s+/).slice(1).map(Number); // user nice system idle iowait irq softirq steal...
+  // user nice system idle iowait irq softirq steal. The two after them (guest,
+  // guest_nice) are already in user and nice: adding them made a host that
+  // runs virtual machines look busier than it is.
+  const parts = line.trim().split(/\s+/).slice(1, 9).map(Number);
   if (parts.length < 4) return null;
   const idle = (parts[3] || 0) + (parts[4] || 0); // idle + iowait
   const total = parts.reduce((a, b) => a + (Number.isFinite(b) ? b : 0), 0);
@@ -221,10 +227,12 @@ async function netBytesPerSec(iface?: string): Promise<number | null> {
   if (!isLinux) return null;
   const a = await readNetBytes(iface);
   if (!a) return null;
+  const since = performance.now();
   await sleep(500);
   const b = await readNetBytes(iface);
   if (!b) return null;
-  const bytes = (b.rx - a.rx + (b.tx - a.tx)) / 0.5;
+  // The time that really passed: on a busy host the sleep takes longer.
+  const bytes = (b.rx - a.rx + (b.tx - a.tx)) / ((performance.now() - since) / 1000);
   return Math.max(0, bytes);
 }
 

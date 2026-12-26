@@ -102,6 +102,19 @@ export function stripMultipleStatements(dsn: string): string {
   }
 }
 
+// MariaDB speaks the MySQL protocol and is set up as a mysql check, but it has
+// no MAX_EXECUTION_TIME ("Unknown system variable", errno 1193). Its own limit
+// is max_statement_time, in seconds with decimals.
+async function setStatementTimeout(connection: mysql.PoolConnection, ms: number): Promise<void> {
+  try {
+    await connection.query(`SET SESSION MAX_EXECUTION_TIME = ${ms}`);
+  } catch (err) {
+    const e = err as { code?: string; errno?: number };
+    if (e?.errno !== 1193 && e?.code !== "ER_UNKNOWN_SYSTEM_VARIABLE") throw err;
+    await connection.query(`SET SESSION max_statement_time = ${ms / 1000}`);
+  }
+}
+
 export async function runQuery(
   dsnRaw: string,
   query: string,
@@ -134,18 +147,26 @@ export async function runQuery(
     // every probe uses the same statement_timeout_ms within its
     // cache key.
     const clampedTimeout = Math.max(1, Math.trunc(statementTimeoutMs));
-    await connection.query(`SET SESSION MAX_EXECUTION_TIME = ${clampedTimeout}`);
     // Client-side deadline: MAX_EXECUTION_TIME is server-side only — a
-    // network partition after connect leaves the promise hanging. Race
+    // network partition after connect leaves the promise hanging, on the
+    // session statements as much as on the query. Race the whole session
     // against statementTimeoutMs + slack; on loss, detach the abandoned
-    // query promise so its eventual rejection can't go unhandled, and
+    // promise so its eventual rejection can't go unhandled, and
     // destroy (not release) the connection since it has an in-flight
     // query and can't safely return to the pool.
-    // Read-only transaction: the engine refuses any write or DDL whatever
-    // the DSN user's privileges; ROLLBACK in finally ends it.
-    await connection.query("START TRANSACTION READ ONLY");
-    inTransaction = true;
-    const queryPromise = connection.query(query);
+    const conn = connection;
+    const queryPromise = (async () => {
+      await setStatementTimeout(conn, clampedTimeout);
+      // Two rows are enough to know there is more than one. Without this limit
+      // the driver loads every row first, and a query without a LIMIT on a big
+      // table takes the agent's memory with it. (A LIMIT in the query wins.)
+      await conn.query("SET SESSION sql_select_limit = 2");
+      // Read-only transaction: the engine refuses any write or DDL whatever
+      // the DSN user's privileges; ROLLBACK in finally ends it.
+      await conn.query("START TRANSACTION READ ONLY");
+      inTransaction = true;
+      return conn.query(query);
+    })();
     const timedOut = Symbol("timeout");
     const raced = await Promise.race([
       queryPromise,
@@ -165,7 +186,7 @@ export async function runQuery(
       return { ok: false, reason: "db_empty_result" };
     }
     if (rows.length > 1) {
-      return { ok: false, reason: "db_multi_row", detail: `query returned ${rows.length} rows` };
+      return { ok: false, reason: "db_multi_row", detail: "query returned more than one row" };
     }
     const row = rows[0] as Record<string, unknown>;
     const cols = Object.keys(row);
@@ -228,6 +249,9 @@ function classifyMyError(err: unknown): MyQueryFailure {
   const e = err as { code?: string; errno?: number; message?: string; sqlState?: string };
   const code = e?.code ?? "";
   // MAX_EXECUTION_TIME firing surfaces as ER_QUERY_TIMEOUT.
+  // MariaDB's max_statement_time surfaces as ER_STATEMENT_TIMEOUT (errno 1969),
+  // a number mysql2 names differently or not at all.
+  if (e?.errno === 1969) return { ok: false, reason: "db_timeout" };
   if (code === "ER_QUERY_TIMEOUT" || code === "ER_QUERY_INTERRUPTED" || code === "PROTOCOL_SEQUENCE_TIMEOUT") {
     return { ok: false, reason: "db_timeout" };
   }

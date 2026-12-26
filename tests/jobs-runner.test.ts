@@ -127,6 +127,20 @@ describe("job runner: failures never leak messages", () => {
   });
 });
 
+describe("job runner: a job that never settles", () => {
+  it("is answered as timed out, and the queue goes on", async () => {
+    const { calls, cloudFetch } = fakeCloud(() => ({ jobs: [{ id: "j5", kind: "stuck", payload: {} }] }));
+    const runner = createJobRunner({
+      cloudFetch,
+      handlers: { stuck: () => new Promise(() => {}) },
+      log: noopLog,
+      jobDeadlineMs: 20,
+    });
+    expect(await runner.pollOnce()).toBeGreaterThan(0);
+    expect(calls.find((c) => c.method === "POST")!.body).toEqual({ ok: false, error: "ETIMEDOUT" });
+  });
+});
+
 describe("job runner: cloud compatibility", () => {
   it("404 on the claim path marks the queue unsupported and backs off to the recheck interval", async () => {
     const seen: boolean[] = [];

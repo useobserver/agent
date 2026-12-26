@@ -56,6 +56,7 @@ mock.module("@aws-sdk/credential-providers", () => ({
 const {
   default: cloudwatchSource,
   classifyCloudwatchError,
+  listMetrics,
   resetCloudwatchClientCacheForTests,
 } = await import("../src/sources/cloudwatch.ts");
 
@@ -141,10 +142,31 @@ describe("CloudWatch source — execute()", () => {
         },
       ],
     });
+    const before = Date.now();
     const r = await cloudwatchSource.execute(baseConfig);
     expect(r.value).toBe(99);
     expect(r.status_hint).toBeUndefined();
-    expect(r.timestamp).toBe(newer.toISOString());
+    // Dated by the reading: the cloud reads a sample dated in the past as a
+    // delayed check, and CloudWatch dates a datapoint by its period's start.
+    expect(Date.parse(r.timestamp)).toBeGreaterThanOrEqual(before);
+    expect(r.metadata?.datapoint_at).toBe(newer.toISOString());
+  });
+
+  it("reads a Sum from the last period that has ended, not from the one still running", async () => {
+    const running = new Date(Date.now() - 10 * 1000);
+    const ended = new Date(running.getTime() - 300 * 1000);
+    sendImpl = async () => ({
+      MetricDataResults: [{ Id: "m1", Timestamps: [running, ended], Values: [3, 900] }],
+    });
+    const cfg = { ...baseConfig, period_seconds: 300 };
+    expect((await cloudwatchSource.execute({ ...cfg, statistic: "Sum" })).value).toBe(900);
+    expect((await cloudwatchSource.execute({ ...cfg, statistic: "SampleCount" })).value).toBe(900);
+    // An average is right from its first data point on, and newer.
+    expect((await cloudwatchSource.execute({ ...cfg, statistic: "Average" })).value).toBe(3);
+
+    // Nothing else there: the running period is better than no data.
+    sendImpl = async () => ({ MetricDataResults: [{ Id: "m1", Timestamps: [running], Values: [3] }] });
+    expect((await cloudwatchSource.execute({ ...cfg, statistic: "Sum" })).value).toBe(3);
   });
 
   it("returns cloudwatch_no_data when the metric has no values in the lookback", async () => {
@@ -179,7 +201,7 @@ describe("CloudWatch source — execute()", () => {
     });
     const r = await cloudwatchSource.execute(baseConfig);
     expect(r.value).toBe(42);
-    expect(r.timestamp).toBe(t1.toISOString());
+    expect(r.metadata?.datapoint_at).toBe(t1.toISOString());
   });
 
   it("sends StartTime = EndTime - 5*period and ScanBy=TimestampDescending", async () => {
@@ -316,5 +338,24 @@ describe("CloudWatch source — client caching", () => {
     FakeCloudWatchClient.prototype.destroy = origDestroy;
     // 70 distinct keys, cap 64 → 6 evictions.
     expect(destroyed).toBeGreaterThanOrEqual(6);
+  });
+});
+
+describe("listMetrics", () => {
+  const page = (n: number, NextToken?: string) => ({
+    Metrics: Array.from({ length: n }, (_, i) => ({ MetricName: `M${i}`, Dimensions: [] })),
+    NextToken,
+  });
+
+  it("says the list is cut when AWS has more pages than it reads", async () => {
+    sendImpl = async () => page(500, "more");
+    const r = await listMetrics({ region: "us-east-1" });
+    expect(r).toMatchObject({ ok: true, truncated: true });
+    expect(r.ok && r.metrics.length).toBe(500);
+  });
+
+  it("says it is whole when the last page was read", async () => {
+    sendImpl = async () => page(12);
+    expect(await listMetrics({ region: "us-east-1" })).toMatchObject({ ok: true, truncated: false });
   });
 });

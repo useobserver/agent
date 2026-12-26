@@ -87,10 +87,12 @@ describe("execute — result extraction", () => {
     expect(r.value).toBe(12.5);
     expect(r.status_hint).toBeUndefined();
   });
-  it("returns a scalar value with Loki's timestamp (not execution time)", async () => {
+  it("dates a value by the agent's clock, not Loki's", async () => {
+    const before = Date.now();
     const r = await loki.execute(cfg({ query: "rate({a=\"SCALAR\"}[5m])" }));
     expect(r.value).toBe(42);
-    expect(r.timestamp).toBe(new Date(1700000000 * 1000).toISOString());
+    expect(Date.parse(r.timestamp)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse((await loki.execute(cfg())).timestamp)).toBeGreaterThanOrEqual(before);
   });
   it("empty result → loki_no_data", async () => {
     const r = await loki.execute(cfg({ query: "rate({a=\"EMPTY\"}[5m])" }));

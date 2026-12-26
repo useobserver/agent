@@ -39,6 +39,23 @@ describe("dispatch", () => {
     expect(r.metadata?.error).toBeTruthy();
   });
 
+  it("reports a timeout for a source that never settles", async () => {
+    const source = sources.getSource("tcp");
+    const real = source.execute;
+    source.execute = () => new Promise(() => {});
+    try {
+      const r = await sources.execute(
+        { id: "m1", source_type: "tcp", source_config: { host: "db.internal", port: 5432 } },
+        {},
+        20,
+      );
+      expect(r.status_hint).toBe("no_data");
+      expect(r.reason).toBe("ETIMEDOUT");
+    } finally {
+      source.execute = real;
+    }
+  });
+
   it("every enumerated runtime ships; custom routes through validateConfig", async () => {
     // database, mtls_http (delegates to http), icmp
     //, websocket, grpc, and custom

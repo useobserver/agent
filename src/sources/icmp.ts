@@ -56,7 +56,8 @@ export function parsePingOutput(out: string): PingOutcome | null {
 
   let avgRttMs: number | null = null;
   const rtt = out.match(
-    /(?:rtt|round-trip)\s+min\/avg\/max\/(?:mdev|stddev)\s*=\s*[\d.]+\/([\d.]+)\//i,
+    // iputils adds /mdev, macOS /stddev, BusyBox (Alpine) neither.
+    /(?:rtt|round-trip)\s+min\/avg\/max(?:\/(?:mdev|stddev))?\s*=\s*[\d.]+\/([\d.]+)\//i,
   );
   if (rtt) {
     const v = Number(rtt[1]);
@@ -78,6 +79,8 @@ export function classifyPingFailure(stderr: string, code: number | null): string
   }
   if (
     s.includes("name or service not known") ||
+    s.includes("name resolution") || // "Temporary failure in name resolution"
+    s.includes("bad address") || // BusyBox
     s.includes("cannot resolve") ||
     s.includes("unknown host") ||
     s.includes("no address associated")

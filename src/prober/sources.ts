@@ -30,11 +30,11 @@ import {
 } from "@observer/probe-config";
 import tcpSource from "../sources/tcp.ts";
 import dnsSource from "../sources/dns.ts";
+import { bodyContains } from "../sources/http.ts";
 import icmpSource from "../sources/icmp.ts";
 import { classifyNetError } from "../sources/net-errors.ts";
 import { isDenied, vetHost, type ResolveFn, type Vetted } from "./guard.ts";
 
-const BODY_PREVIEW_BYTES = 4096;
 const MS_PER_DAY = 86_400_000;
 
 export interface ProberDeps {
@@ -256,7 +256,7 @@ export async function proberHttp(config: HttpConfig, deps: ProberDeps): Promise<
       // the evaluation is synchronous on this shared process.
       const body = await readCapped(res, OUTSIDE_IN_MAX_BODY_BYTES);
       if (body.truncated) return noData("json_body_too_large", { status: res.status });
-      if (config.body_match && !body.text.slice(0, BODY_PREVIEW_BYTES).includes(config.body_match)) {
+      if (config.body_match && !body.text.includes(config.body_match)) {
         return noData("body_mismatch", { status: res.status });
       }
       const extracted = parseAndExtract(body.text, config.json_path, {
@@ -268,8 +268,7 @@ export async function proberHttp(config: HttpConfig, deps: ProberDeps): Promise<
       return { value: extracted.value, timestamp: now(), metadata: { status: res.status, response_time_ms: elapsed } };
     }
     if (config.body_match) {
-      const body = await readCapped(res, BODY_PREVIEW_BYTES);
-      if (!body.text.includes(config.body_match)) return noData("body_mismatch", { status: res.status });
+      if (!(await bodyContains(res, config.body_match))) return noData("body_mismatch", { status: res.status });
     } else {
       discard(res);
     }

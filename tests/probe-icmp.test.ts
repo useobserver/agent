@@ -91,6 +91,14 @@ describe("parsePingOutput", () => {
     expect(r!.received).toBe(3);
     expect(r!.avgRttMs).toBeCloseTo(11.4, 1);
   });
+  it("parses BusyBox output (Alpine), which has no deviation", () => {
+    const r = parsePingOutput(
+      "PING 10.0.0.1 (10.0.0.1): 56 data bytes\n64 bytes from 10.0.0.1: seq=0 ttl=64 time=0.765 ms\n\n" +
+        "--- 10.0.0.1 ping statistics ---\n2 packets transmitted, 2 packets received, 0% packet loss\n" +
+        "round-trip min/avg/max = 0.5/0.765/1.0 ms\n",
+    );
+    expect(r).toEqual({ transmitted: 2, received: 2, avgRttMs: 0.765 });
+  });
   it("parses partial loss", () => {
     const r = parsePingOutput(PARTIAL_LOSS);
     expect(r!.transmitted).toBe(4);
@@ -115,6 +123,8 @@ describe("classifyPingFailure", () => {
   it("dns failure", () => {
     expect(classifyPingFailure("ping: nope.invalid: Name or service not known", 2)).toBe("icmp_dns_failed");
     expect(classifyPingFailure("ping: cannot resolve nope: Unknown host", 68)).toBe("icmp_dns_failed");
+    expect(classifyPingFailure("ping: db.internal: Temporary failure in name resolution", 2)).toBe("icmp_dns_failed");
+    expect(classifyPingFailure("ping: bad address 'nope.invalid'", 1)).toBe("icmp_dns_failed");
   });
   it("binary missing", () => {
     expect(classifyPingFailure("not found", 127)).toBe("icmp_unavailable");

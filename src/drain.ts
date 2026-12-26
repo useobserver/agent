@@ -33,7 +33,9 @@ interface ClassifiedError {
 }
 
 // 4xx that mean "this payload will never succeed" — safe to ack-and-drop.
-// Everything else (401/403 token-rotation races, 408 timeout, 425 too-early,
+// Everything else (401/403 token-rotation races, 404 from a proxy or ingress
+// that has no route to the cloud for a moment (the receiver itself never
+// answers 404), 408 timeout, 425 too-early,
 // 429 backpressure, all 5xx, network) is transient and MUST be retried, or the
 // SQLite WAL — which exists precisely to survive cloud unavailability — gets
 // silently emptied on a recoverable error.
@@ -46,7 +48,7 @@ interface ClassifiedError {
 // owns this key, and the cloud will keep rejecting this process until it
 // restarts. Retrying would queue-spin forever, so drop — with a dedicated,
 // throttled warning instead of the per-batch drop log.
-const DROP_STATUSES = new Set([400, 404, 409, 413, 422]);
+const DROP_STATUSES = new Set([400, 409, 413, 422]);
 
 const FENCE_WARN_INTERVAL_MS = 5 * 60 * 1_000;
 

@@ -236,6 +236,7 @@ describe("proberHttp body preview", () => {
         // One write well over the 4 KiB preview cap, with the marker early.
         return void res.writeHead(200, { "content-type": "text/html" }).end(`<html>MARKER ${"x".repeat(64 * 1024)}</html>`);
       }
+      if (req.url === "/late") return void res.writeHead(200).end(`<html>${"x".repeat(64 * 1024)} MARKER</html>`);
       res.writeHead(200).end("ok");
     });
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
@@ -255,6 +256,10 @@ describe("proberHttp body preview", () => {
     const r = await proberHttp({ url: "http://public.example.com/big", timeout_ms: 3000, body_match: "MARKER" } as never, deps());
     expect(r.status_hint).toBeUndefined();
     expect(typeof r.value).toBe("number");
+  });
+  it("finds body_match behind a long head, like an agent does", async () => {
+    const r = await proberHttp({ url: "http://public.example.com/late", timeout_ms: 3000, body_match: "MARKER" } as never, deps());
+    expect(r.status_hint).toBeUndefined();
   });
   it("keeps the prober's User-Agent even when the check sets one", async () => {
     let ua = "";
