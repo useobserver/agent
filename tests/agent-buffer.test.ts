@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { closeSync, mkdtempSync, openSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn } from "bun:test";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readdirSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBuffer } from "../src/buffer";
@@ -199,6 +200,93 @@ describe("a buffer file damaged after its first pages", () => {
 });
 
 describe("post-close behavior", () => {
+  // Every result passes through the queue, so a full disk must not stop it.
+  describe("a file that can't be written", () => {
+    const realPrepare = Database.prototype.prepare;
+    let full = false;
+    const drain = () => {
+      const seen = [];
+      for (const batch of buf.batches(2)) for (const r of batch) seen.push(JSON.parse(r.payload).n), buf.ack(r.id);
+      return seen;
+    };
+    beforeEach(() => {
+      full = false;
+      Database.prototype.prepare = function (...args) {
+        const statement = realPrepare.apply(this, args);
+        if (this.filename === ":memory:") return statement;
+        const run = statement.run.bind(statement);
+        statement.run = (...values) => {
+          if (full) throw Object.assign(new Error("database or disk is full"), { code: "SQLITE_FULL" });
+          return run(...values);
+        };
+        return statement;
+      };
+    });
+    afterEach(() => {
+      Database.prototype.prepare = realPrepare;
+      setSystemTime();
+    });
+
+    it("goes on in memory with everything that waited, and back into the file when it works again", () => {
+      buf = createBuffer(bufferPath);
+      buf.keep("definitions", "the list");
+      for (const n of [1, 2, 3]) buf.enqueue({ n });
+      const [inFlight] = buf.batches(1);
+      full = true;
+      buf.enqueue({ n: 4 });
+      expect(buf.inMemory).toContain("SQLITE_FULL");
+      expect(buf.size()).toBe(4);
+      expect(buf.kept("definitions")).toBe("the list");
+      buf.ack(inFlight[0].id); // read from the file, sent by now
+      buf.enqueue({ n: 5 });
+
+      setSystemTime(new Date(Date.now() + 61_000));
+      buf.enqueue({ n: 6 }); // still full
+      expect(buf.inMemory).not.toBeNull();
+      full = false;
+      buf.enqueue({ n: 7 }); // not a minute later yet
+      expect(buf.inMemory).not.toBeNull();
+      setSystemTime(new Date(Date.now() + 61_000));
+      buf.enqueue({ n: 8 });
+      expect(buf.inMemory).toBeNull();
+
+      buf.close();
+      buf = createBuffer(bufferPath); // it is in the file: a restart keeps it
+      expect(buf.kept("definitions")).toBe("the list");
+      expect(drain()).toEqual([2, 3, 4, 5, 6, 7, 8]);
+    });
+
+    it("sends what the memory took over once only", () => {
+      buf = createBuffer(bufferPath);
+      for (const n of [1, 2, 3]) buf.enqueue({ n });
+      full = true;
+      buf.enqueue({ n: 4 });
+      expect(drain()).toEqual([1, 2, 3, 4]);
+      full = false;
+      setSystemTime(new Date(Date.now() + 61_000));
+      buf.enqueue({ n: 5 });
+      expect(buf.inMemory).toBeNull();
+      expect(drain()).toEqual([5]);
+    });
+
+    it("keeps the rows of a file that could not even be opened", () => {
+      buf = createBuffer(bufferPath);
+      for (const n of [1, 2]) buf.enqueue({ n });
+      buf.close();
+      renameSync(bufferPath, `${bufferPath}.away`);
+      mkdirSync(bufferPath); // can't be opened
+      buf = createBuffer(bufferPath);
+      buf.enqueue({ n: 3 });
+      expect(buf.inMemory).toContain("SQLITE_CANTOPEN");
+      rmdirSync(bufferPath);
+      renameSync(`${bufferPath}.away`, bufferPath);
+      setSystemTime(new Date(Date.now() + 61_000));
+      buf.enqueue({ n: 4 });
+      expect(buf.inMemory).toBeNull();
+      expect(drain()).toEqual([1, 2, 3, 4]);
+    });
+  });
+
   it("close() is idempotent; post-close calls no-op instead of resurrecting the DB", () => {
     buf = createBuffer(bufferPath);
     buf.enqueue({ metric_id: "m1" });

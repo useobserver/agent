@@ -24,6 +24,29 @@ The agent keeps results it could not send yet in a local queue on a
 PersistentVolumeClaim at `/data`. Set `persistence.enabled=false` on clusters
 without a storage class; the queue is then lost when the pod restarts.
 
+## Is it working?
+
+The agent serves a page about itself: whether it reaches Observer, your checks
+with their last results, and what to do when something is wrong.
+
+```sh
+kubectl port-forward deploy/observer-agent 10101 -n observability
+```
+
+Then open <http://127.0.0.1:10101>.
+
+## Upgrade
+
+Use the same values as at the install:
+
+```sh
+helm upgrade observer-agent oci://ghcr.io/useobserver/charts/observer-agent \
+  -n observability --set existingSecret.name=observer-agent
+```
+
+Results that wait to be sent stay on the volume. What changed in the agent is in its
+[changelog](https://github.com/useobserver/agent/blob/main/CHANGELOG.md).
+
 ## Probe secrets
 
 Checks reference secrets by environment variable name (`connection_string_ref`,

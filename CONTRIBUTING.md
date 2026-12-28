@@ -17,8 +17,8 @@ actual merge into the source of truth happens privately.
 ## What lives here
 
 - `src/`: the agent runtime (cron loop, push, heartbeat, source
-  dispatch, local SQLite write-ahead buffer, drain controller,
-  embedded debug dashboard).
+  dispatch, local queue of unsent results, and the agent's own page
+  on port 10101).
 - `tests/`: Bun test suite.
 - `packages/protocol/`: vendored copy of the cloud↔agent wire
   contract (heartbeat shape, push payload, agent-health state machine).
@@ -48,7 +48,7 @@ The agent expects the following environment variables:
 | `PROMETHEUS_SERVER_URL` | no | Prometheus base URL for `prometheus` metrics. When unset, the agent warns at boot and those metrics report `no_data`. |
 | `BROADCAST_LOGS` | no | Default `false`. PromQL queries are always redacted. |
 
-See the README's Environment section for the full list.
+See the README's Configuration section for the full list.
 
 `bun:sqlite` writes a local buffer to `observer-agent-buffer.db`.
 `.gitignore` excludes the file.

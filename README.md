@@ -21,18 +21,18 @@ each check's status on your host and sends the result to Observer Cloud over
 one outbound HTTPS connection. Nothing connects in.
 
 ```
-┌─────────────────┐   probe (5-60s)   ┌──────────────┐    push (verdicts)     ┌──────────────┐
-│ Prometheus,     │ ─────────────────▶│ Observer     │ ──────────────────────▶│ Observer     │
-│ HTTP, TCP, DNS, │                   │ Agent        │                        │ Cloud        │
-│ TLS, databases, │                   │ (this repo)  │                        │ status pages │
-│ OTLP push, …    │                   │              │                        │              │
-└─────────────────┘                   └──────────────┘                        └──────────────┘
+┌─────────────────┐   reads, each on   ┌──────────────┐   sends results,   ┌──────────────┐
+│ Prometheus,     │   its own interval │ Observer     │   outbound HTTPS   │ Observer     │
+│ HTTP, TCP, DNS, │ ◀───────────────── │ Agent        │ ─────────────────▶ │ Cloud        │
+│ TLS, databases, │                    │ (this repo)  │                    │ status pages │
+│ OTLP, logs, …   │                    │              │                    │              │
+└─────────────────┘                    └──────────────┘                    └──────────────┘
 ```
 
 **What leaves your network:** readings and verdicts (value, status, time and
 a reason code), and a heartbeat about the agent itself: version and build,
-uptime, host name, queue depth, active source types and the names of custom
-probes.
+uptime, host name and time, queue depth, active source types and the names of
+custom probes.
 
 **What stays on your host:** credentials, connection strings, raw query
 responses and custom probe descriptions. Log forwarding (`BROADCAST_LOGS`)
@@ -40,13 +40,14 @@ is off by default. Browsing CloudWatch metrics from the console returns
 metric names and dimensions, never values. More in
 [Security and privacy](#security-and-privacy).
 
-**Contents:** [Install](#install) ·
-[Check secrets](#check-secrets) · [Probe types](#probe-types) ·
-[Requirements](#requirements) · [Configuration](#configuration) ·
+**Contents:** [Install](#install) · [Is it working?](#is-it-working) ·
+[Upgrade](#upgrade) · [Check secrets](#check-secrets) ·
+[Probe types](#probe-types) · [Requirements](#requirements) ·
+[Configuration](#configuration) ·
 [Security and privacy](#security-and-privacy) ·
 [Restricted networks](#restricted-networks-proxy-and-egress-allowlist) ·
-[Debug dashboard](#debug-dashboard) · [Heartbeat relay](#heartbeat-relay) ·
-[How it works](#how-it-works) · [Development](#development)
+[Heartbeat relay](#heartbeat-relay) · [How it works](#how-it-works) ·
+[Development](#development)
 
 ## Install
 
@@ -63,8 +64,8 @@ curl -fsSL https://use.observer/install.sh | AGENT_KEY=obs_live_... sh
 The script downloads the agent binary for the machine, checks it against
 `SHA256SUMS.txt` and installs it. On Linux with systemd it runs the agent as
 the `observer-agent` service, with its settings in
-`/etc/observer-agent/agent.env`. On macOS it installs a LaunchAgent. The offline queue lives on local
-disk. Running it again upgrades the binary and keeps the key unless you
+`/etc/observer-agent/agent.env`. On macOS (13 or newer) it installs a LaunchAgent. The offline queue lives on
+local disk. Running it again upgrades the binary and keeps the key unless you
 give a new one.
 
 The script is [`install.sh`](install.sh) at the repository root, the same
@@ -75,8 +76,14 @@ release and fall back to `use.observer`.
 ### Docker
 
 ```bash
-docker run -v observer-agent-buffer:/data --env-file .env ghcr.io/useobserver/agent:1
+docker run -d --name observer-agent --restart unless-stopped \
+  -v observer-agent-buffer:/data \
+  -e AGENT_KEY=obs_live_... \
+  ghcr.io/useobserver/agent:1
 ```
+
+`docker logs observer-agent` says `Connected to Observer` once it has
+reached Observer.
 
 - **Keep the `/data` volume.** The image sets
   `BUFFER_PATH=/data/observer-agent-buffer.db`, so readings queued during a
@@ -86,15 +93,15 @@ docker run -v observer-agent-buffer:/data --env-file .env ghcr.io/useobserver/ag
   reached goes on with them. Without a volume on `/data` both are lost with
   the container.
 - **Tags.** `:1` is the latest 1.x release. Pin an exact version such as
-  `:1.9.1` if you want upgrades to be explicit. `latest` moves only on
+  `:1.10.0` if you want upgrades to be explicit. `latest` moves only on
   release tags. Each release on the Releases page also ships standalone
   binaries with a `SHA256SUMS.txt` checksum file (named `SHA256SUMS` before
   1.6.0).
-- **Debug dashboard.** It binds to `127.0.0.1` inside the container, so
-  `-p 10101:10101` alone will not reach it (a published port dials the
-  container's external interface, not its loopback). To expose it, set
-  `DEBUG_DASHBOARD_HOST=0.0.0.0` and a `DEBUG_DASHBOARD_TOKEN`, then publish
-  the port. See [Debug dashboard](#debug-dashboard).
+- **The agent's own page** listens on `127.0.0.1` inside the container, so
+  `-p 10101:10101` alone does not reach it. Add
+  `-e DEBUG_DASHBOARD_HOST=0.0.0.0 -e DEBUG_DASHBOARD_TOKEN=<a long random
+  password> -p 127.0.0.1:10101:10101`, then open `http://localhost:10101`.
+  See [Is it working?](#is-it-working)
 - **No `ping`.** The image is distroless and ships no `ping` binary, so the
   `icmp` source reports `no_data` in it, and `--cap-add=NET_RAW` alone does
   not change that. For `icmp` checks, use the standalone binary on a host
@@ -121,8 +128,8 @@ helm install observer-agent oci://ghcr.io/useobserver/charts/observer-agent \
 The chart runs one replica (one agent key per release), keeps the local
 queue on a 1Gi PersistentVolumeClaim at `/data`, runs as non-root with a
 read-only root filesystem, and checks the agent with the image's own Bun
-against `/healthz`. The debug dashboard stays on loopback inside the pod;
-the chart's install notes show how to open it from your machine.
+against `/healthz`. The [agent's own page](#is-it-working) stays inside the
+pod; the chart's install notes show how to open it from your machine.
 
 - **Check secrets:** put them in a Secret and pass it with `envFrom`. See
   [Check secrets](#check-secrets) for how to name them.
@@ -207,6 +214,55 @@ A `.env` file works too. `PROMETHEUS_SERVER_URL` is needed only for
 `prometheus` checks report `no_data`, and every other source works
 normally.
 
+## Is it working?
+
+The agent serves a page about itself on port 10101. On the machine it runs
+on, open `http://127.0.0.1:10101`.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/screenshot-dark.png">
+    <img src="assets/screenshot.png" alt="The agent's own page: the way from the checks through the agent to Observer, and the list of checks with their last results" width="100%">
+  </picture>
+</p>
+
+- **At the top**, whether the agent reaches Observer and since when. If
+  something is wrong with the agent (a refused key, a proxy in the way, a
+  wrong clock, a full disk), it says so in words and what to do about it.
+- **Your checks**, by name: what each one looks at, its last value and
+  status, its last 30 runs, and for a check without data the reason and what
+  to try.
+- **What happened**: the last lines of the log that matter.
+
+To open it from another machine, set `DEBUG_DASHBOARD_HOST=0.0.0.0` and a
+`DEBUG_DASHBOARD_TOKEN`. The browser asks for a password: that is the token,
+with any user name. Scripts can send it as `Authorization: Bearer <token>`.
+The page speaks plain HTTP, so keep the port inside your private network.
+`ENABLE_DEBUG_DASHBOARD=false` turns the page off.
+
+The same facts are at `/api/state` as JSON. `/healthz` answers `ok` without
+a token while the agent runs, for a container or service check.
+
+**No page at hand?** The log tells the same story: `docker logs`,
+`kubectl logs` or `journalctl -u observer-agent`. It says when the agent is
+connected, when the connection is lost and why, again every hour while it
+lasts, when it is back, and which check has no data for which reason.
+`observer-agent --version` prints the version and build, `--help` the
+settings you need first.
+
+## Upgrade
+
+| Installed with | Upgrade |
+|---|---|
+| Install script | run the same command again; it keeps the key and the settings |
+| Docker | `docker pull ghcr.io/useobserver/agent:1`, then remove the container and start it again with the same command |
+| Docker Compose | `docker compose pull && docker compose up -d` |
+| Helm | `helm upgrade` with the same values as at the install, for example `helm upgrade observer-agent oci://ghcr.io/useobserver/charts/observer-agent -n observability --set existingSecret.name=observer-agent` |
+
+Results that wait to be sent, and the last list of checks, are in the file at
+`BUFFER_PATH`. With that on a volume an upgrade loses nothing. What changed
+in each version is in [`CHANGELOG.md`](CHANGELOG.md).
+
 ## Check secrets
 
 A check never stores a secret. Its config names an environment variable on
@@ -281,9 +337,9 @@ type and reports the sample value below.
 
 ## Requirements
 
-- **Bun.** The agent runs `.ts` directly, with no build step, and needs
-  Bun 1.0 or later. The image and the release binaries are built on Bun
-  1.4.5.
+- **Nothing to install first** for the image and the binaries: everything is
+  inside. To run it from source you need [Bun](https://bun.sh) 1.4.5, the
+  version the image and the binaries are built on.
 - **Linux** is first-class for the `host` source (it reads `/proc`). macOS is
   supported with coarser values: memory is Activity Monitor's "Memory Used"
   (wired + active + compressed pages over physical memory, from `vm_stat` and
@@ -330,19 +386,19 @@ Every setting is an environment variable. Only `AGENT_KEY` is required.
 | Variable              | Default                      | Purpose |
 | --------------------- | ---------------------------- | ------- |
 | `BUFFER_PATH`         | `./observer-agent-buffer.db` | Local SQLite file for unsent results and the last list of checks. The container image sets `/data/observer-agent-buffer.db`; mount a volume on `/data` |
-| `BUFFER_MAX_ROWS`     | `200000`                     | Max queued samples before the oldest are dropped (about 60 MB; about 33 h for 50 metrics at 30 s) |
+| `BUFFER_MAX_ROWS`     | `200000`                     | Max unsent results before the oldest are dropped. The default takes about 60 MB and lasts more than two days for 50 checks that report every minute |
 | `VERBOSE`             | `false`                      | DEBUG-level local logs |
 | `BROADCAST_LOGS`      | `false`                      | Forward agent logs to the cloud for the operator dashboard |
 | `LOG_BROADCAST_LEVEL` | `WARN`                       | Minimum level to forward |
 
-**Debug dashboard and heartbeat relay**
+**The agent's own page and heartbeat relay**
 
 | Variable                  | Default     | Purpose |
 | ------------------------- | ----------- | ------- |
-| `ENABLE_DEBUG_DASHBOARD`  | `true`      | Serve the local [debug dashboard](#debug-dashboard) |
-| `DEBUG_DASHBOARD_HOST`    | `127.0.0.1` | Dashboard bind address. A non-loopback address requires `DEBUG_DASHBOARD_TOKEN` |
-| `DEBUG_DASHBOARD_PORT`    | `10101`     | Dashboard port |
-| `DEBUG_DASHBOARD_TOKEN`   | (unset)     | Bearer token for the dashboard. Required before it binds a non-loopback address |
+| `ENABLE_DEBUG_DASHBOARD`  | `true`      | Serve the [agent's own page](#is-it-working) |
+| `DEBUG_DASHBOARD_HOST`    | `127.0.0.1` | Address the page listens on. Anything but loopback requires `DEBUG_DASHBOARD_TOKEN` |
+| `DEBUG_DASHBOARD_PORT`    | `10101`     | Port of the page |
+| `DEBUG_DASHBOARD_TOKEN`   | (unset)     | Password for the page (or bearer token for scripts). Required before it listens on anything but loopback |
 | `HEARTBEAT_RELAY_ENABLED` | `false`     | `true` starts the [heartbeat relay](#heartbeat-relay) for jobs without internet access |
 | `HEARTBEAT_RELAY_HOST`    | `127.0.0.1` | Relay bind address. Set `0.0.0.0` to accept pings from other hosts or pods |
 | `HEARTBEAT_RELAY_PORT`    | `10102`     | Relay port |
@@ -371,11 +427,11 @@ Every setting is an environment variable. Only `AGENT_KEY` is required.
 - **Readings, verdicts and agent telemetry.** Each push carries
   `{ metric_id, value, status, timestamp }` plus an optional reason code.
   Every 30 seconds the agent sends a heartbeat about itself: version and
-  build, uptime, host name (`os.hostname()`), queue depth and age, active
-  source types, and the names of custom probes (from 1.7.0 a probe's
-  description stays on the host). Credentials, connection strings and raw
-  query responses stay on your host; query strings are sha256-prefixed in
-  any logs.
+  build, uptime, host name (`os.hostname()`), the host's time (from 1.10.0),
+  queue depth and age, active source types, and the names of custom probes
+  (from 1.7.0 a probe's description stays on the host). Credentials,
+  connection strings and raw query responses stay on your host; query
+  strings are sha256-prefixed in any logs.
 - **Secrets stay local.** Connection strings, AWS credentials, client keys
   and auth headers are read from named env vars on the host and never sent
   to the cloud. A check can read only the names described in
@@ -392,7 +448,7 @@ Every setting is an environment variable. Only `AGENT_KEY` is required.
   on, only entries at or above `LOG_BROADCAST_LEVEL` are sent.
 - **TLS on by default.** Certificate verification on the cloud channel is on
   unless you set `SKIP_SSL_VERIFICATION=true`.
-- **Loopback by default.** The debug dashboard and the OTLP receiver bind to
+- **Loopback by default.** The agent's own page and the OTLP receiver bind to
   `127.0.0.1`, and each refuses a non-loopback address until you set its
   bearer token (`DEBUG_DASHBOARD_TOKEN` / `OBSERVER_OTLP_BEARER_TOKEN`). The
   heartbeat relay is off unless `HEARTBEAT_RELAY_ENABLED=true`, binds
@@ -402,8 +458,8 @@ Every setting is an environment variable. Only `AGENT_KEY` is required.
 ## Restricted networks (proxy and egress allowlist)
 
 The agent works with the Bun runtime's proxy, `NO_PROXY` and CA-bundle
-variables. The behavior below was verified on **Bun 1.4.4** by running the
-agent, including the compiled binary, behind a local proxy.
+variables. The behavior below was verified by running the agent, including
+the compiled binary, behind a local proxy.
 
 ### Egress requirements
 
@@ -443,7 +499,7 @@ directly:
 export NO_PROXY="prometheus.internal,.corp.local,10.20.30.40"
 ```
 
-`NO_PROXY` matching, verified on Bun 1.4.4:
+How `NO_PROXY` matches:
 
 | Form                        | Example               | Matches                         |
 | --------------------------- | --------------------- | ------------------------------- |
@@ -493,18 +549,6 @@ development only.
   no runtime dependency to fetch, so it runs on hosts that cannot reach a
   package registry. It honors the proxy and CA variables above in the same
   way. `observer-agent --version` prints its version and build, without a key.
-
-## Debug dashboard
-
-When `ENABLE_DEBUG_DASHBOARD=true` (the default), the agent serves a small
-status page at `http://127.0.0.1:10101`: live counters, queue depth, recent
-pushes and active source types. To reach it from another host, set
-`DEBUG_DASHBOARD_HOST` and a `DEBUG_DASHBOARD_TOKEN`, then send the token as
-a bearer credential.
-
-<p align="center">
-    <img src="assets/screenshot.jpg" alt="Observer Agent - Debug dashboard" height="100%">
-</p>
 
 ## Heartbeat relay
 
@@ -568,9 +612,12 @@ internet.
   runs within 8 seconds; after that, checks are spread over the interval
   instead of all running at the same moment. A verdict is pushed when the
   status changes or when its forced-push interval comes around.
-- **Offline queue.** Pending pushes are held in a durable local SQLite
-  queue (`bun:sqlite`) and drained with exponential backoff, so a short
-  cloud outage never drops data.
+- **Offline queue.** Every result goes into a local SQLite file first and is
+  sent from there, so an outage of Observer or of your connection loses
+  nothing while the queue has room. The agent tries again with growing
+  waits, and sends what has piled up within seconds once the connection is
+  back. If the file can't be written (a full or read-only disk), it goes on
+  in memory and says so on its page.
 
 ### Status evaluation
 
@@ -679,12 +726,17 @@ strict-operator rules above and produces the final status.
 │   ├── status.ts         # Strict-operator comparison helpers
 │   ├── buffer.ts         # Durable on-disk queue (bun:sqlite)
 │   ├── drain.ts          # Drain controller with exponential backoff
-│   └── dashboard.ts      # Embedded debug dashboard (:10101)
+│   ├── cloud-link.ts     # The connection to Observer, and what is wrong with it
+│   └── dashboard*.ts     # The agent's own page (:10101)
 ├── packages/
 │   ├── protocol/         # Cloud↔agent wire contract
-│   └── probe-config/     # Zod schemas
+│   ├── probe-config/     # Zod schemas and the words for reason codes
+│   └── retry/            # How long a call may take, and when it is tried again
+├── charts/               # Helm chart
+├── deploy/               # Templates for clouds and app platforms
 ├── tests/                # Bun tests
 ├── scripts/              # Binary build driver (bun --compile)
+├── install.sh            # The install script
 ├── Dockerfile
 ├── docker-compose.yml
 ├── LICENSE               # Apache-2.0

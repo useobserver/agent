@@ -1,12 +1,16 @@
 // Local write-ahead buffer for unsent metric payloads.
 //
-// SQLite-backed (bun:sqlite) so it survives agent restarts. The same file
-// keeps the last list of checks, to start from when the cloud can't be
-// reached (last-definitions.ts). On every
-// failed cloud push the payload is appended; the drain controller
-// flushes with exponential backoff. Capped at MAX_ROWS rows: oldest
-// entries are evicted beyond the cap and the eviction is logged so
-// operators notice persistent outages.
+// SQLite-backed (bun:sqlite) so it survives agent restarts. Every result is
+// written here first; the drain controller sends them on. The same file keeps
+// the last list of checks, to start from when the cloud can't be reached
+// (last-definitions.ts). Capped at MAX_ROWS rows: oldest entries are evicted
+// beyond the cap and the eviction is logged so operators notice persistent
+// outages.
+//
+// When the file can't be written (a full disk, missing rights), the queue goes
+// on in memory and moves back into the file once that works again. Every result
+// passes through here, so without it a full disk would stop all of them, with
+// Observer in reach.
 
 import { Database } from "bun:sqlite";
 import { renameSync } from "node:fs";
@@ -25,6 +29,12 @@ const DEFAULT_BUFFER_MAX_ROWS = 200000;
 // After this many damaged files since the start the disk itself is suspect:
 // stay in memory instead of leaving one more file behind each time.
 const MAX_RECOVERIES = 3;
+
+// While the queue is only in memory: how often to look at the file again, and
+// how much has to fit into it, so that the last free kilobyte doesn't count as
+// "works again".
+const TRY_FILE_EVERY_MS = 60_000;
+const ROOM_BYTES = 256 * 1024;
 
 // Resolve the eviction cap defensively: a non-numeric/empty BUFFER_MAX_ROWS
 // (Number("foo")=NaN, Number("")=0) must NOT disable eviction — that would let
@@ -50,6 +60,13 @@ function isCorruptionError(error: unknown): boolean {
     /SQLITE_CORRUPT|SQLITE_NOTADB/i.test(code) ||
     /database disk image is malformed|file is not a database/i.test(message)
   );
+}
+
+// The file is whole, but it can't be written: no space, no rights, a disk or a
+// network share that fails.
+function isWriteError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  return typeof code === "string" && /^SQLITE_(FULL|IOERR|READONLY|CANTOPEN)/.test(code);
 }
 
 function errText(error: unknown): string {
@@ -91,10 +108,16 @@ const CREATE_TABLES = `
   );
 `;
 
-function openInMemory(): Database {
+interface Opened {
+  db: Database;
+  /** Why the rows are only in memory; null while they are in the file. */
+  inMemory: string | null;
+}
+
+function openInMemory(why: unknown): Opened {
   const db = new Database(":memory:");
   db.exec(CREATE_TABLES);
-  return db;
+  return { db, inMemory: errText(why) };
 }
 
 // Open the buffer database defensively. A garbage file often opens
@@ -107,26 +130,30 @@ function openInMemory(): Database {
 // - Anything else unrecoverable (SQLITE_FULL, permissions, …) → fall
 //   back to an IN-MEMORY database. Non-persistent, but delivering
 //   recent samples beats delivering none.
-function openDatabase(bufferPath: string): Database {
-  const attempt = (): Database => {
-    const db = new Database(bufferPath);
+function openFile(bufferPath: string): Opened {
+  const db = new Database(bufferPath);
+  try {
+    db.exec("PRAGMA journal_mode = WAL");
+    db.exec("PRAGMA synchronous = NORMAL");
+    // A backup or another program may hold the file for a moment.
+    db.exec("PRAGMA busy_timeout = 2000");
+    // Cheap corruption probe — touches page 1 so a bad file fails
+    // here, at open time, not on the first enqueue mid-flight.
+    db.prepare("SELECT count(*) AS n FROM sqlite_master").get();
+    db.exec(CREATE_TABLES);
+    return { db, inMemory: null };
+  } catch (error) {
     try {
-      db.exec("PRAGMA journal_mode = WAL");
-      db.exec("PRAGMA synchronous = NORMAL");
-      // Cheap corruption probe — touches page 1 so a bad file fails
-      // here, at open time, not on the first enqueue mid-flight.
-      db.prepare("SELECT count(*) AS n FROM sqlite_master").get();
-      db.exec(CREATE_TABLES);
-      return db;
-    } catch (error) {
-      try {
-        db.close();
-      } catch {
-        /* already unusable */
-      }
-      throw error;
+      db.close();
+    } catch {
+      /* already unusable */
     }
-  };
+    throw error;
+  }
+}
+
+function openDatabase(bufferPath: string): Opened {
+  const attempt = (): Opened => openFile(bufferPath);
 
   try {
     return attempt();
@@ -140,25 +167,25 @@ function openDatabase(bufferPath: string): Database {
           `[buffer] ERROR: recreating the buffer at ${bufferPath} failed too (${errText(retryError)}). ` +
             `Falling back to a NON-PERSISTENT in-memory buffer — samples will not survive a restart.`,
         );
-        return openInMemory();
+        return openInMemory(retryError);
       }
     }
     console.error(
       `[buffer] ERROR: cannot open SQLite buffer at ${bufferPath} (${errText(openError)}). ` +
         `Falling back to a NON-PERSISTENT in-memory buffer — samples will not survive a restart.`,
     );
-    return openInMemory();
+    return openInMemory(openError);
   }
 }
 
 export function createBuffer(bufferPath: string, { maxRows }: CreateBufferOptions = {}): BufferAccess {
   const cap = resolveBufferCap(maxRows, process.env.BUFFER_MAX_ROWS);
-  console.log(`[buffer] eviction cap = ${cap} rows`);
+  console.log(`[INFO] Queue ${bufferPath}: at most ${cap.toLocaleString("en")} entries.`);
 
   // INSERT → COUNT → DELETE-oldest as one atomic unit so a crash
   // between statements can't leave the buffer above cap or the count
   // observed by a concurrent reader mid-eviction.
-  const connect = (db: Database) => {
+  const connect = ({ db, inMemory }: Opened) => {
     const count = db.prepare("SELECT COUNT(*) AS n FROM metric_buffer");
     const insert = db.prepare("INSERT INTO metric_buffer (payload) VALUES (?)");
     const deleteOldest = db.prepare(
@@ -166,6 +193,7 @@ export function createBuffer(bufferPath: string, { maxRows }: CreateBufferOption
     );
     return {
       db,
+      inMemory,
       count,
       selectBatch: db.prepare("SELECT id, payload FROM metric_buffer ORDER BY id ASC LIMIT ?"),
       deleteById: db.prepare("DELETE FROM metric_buffer WHERE id = ?"),
@@ -184,7 +212,78 @@ export function createBuffer(bufferPath: string, { maxRows }: CreateBufferOption
       }),
     };
   };
-  let conn = connect(openDatabase(bufferPath));
+
+  // Ids go on above the old ones: a batch read from the old database may still
+  // be on its way, and acking it must not delete new rows.
+  const openAbove = (opened: Opened) => {
+    opened.db.prepare("DELETE FROM sqlite_sequence WHERE name = 'metric_buffer'").run();
+    opened.db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('metric_buffer', ?)").run(Date.now());
+    return connect(opened);
+  };
+
+  const first = openDatabase(bufferPath);
+  let conn = first.inMemory === null ? connect(first) : openAbove(first);
+
+  // Everything `from` holds, with the same ids, into `to`.
+  const copyInto = (to: Database, from: Database): void => {
+    const row = to.prepare("INSERT OR REPLACE INTO metric_buffer (id, payload, created_at) VALUES (?, ?, ?)");
+    const text = to.prepare("INSERT OR REPLACE INTO kept (name, text) VALUES (?, ?)");
+    for (const r of from.query("SELECT id, payload, created_at FROM metric_buffer ORDER BY id").iterate() as Iterable<{ id: number; payload: string; created_at: number }>) {
+      row.run(r.id, r.payload, r.created_at);
+    }
+    for (const k of from.query("SELECT name, text FROM kept").all() as Array<{ name: string; text: string }>) text.run(k.name, k.text);
+  };
+
+  let triedFileAt = Date.now();
+  // The rows in the file that the memory took over: they are not to be sent twice.
+  let tookOver = 0;
+
+  function goOnInMemory(why: unknown): void {
+    const opened = openInMemory(why);
+    try {
+      opened.db.transaction(() => copyInto(opened.db, conn.db))();
+      tookOver = (conn.db.query("SELECT max(id) AS id FROM metric_buffer").get() as { id: number | null }).id ?? 0;
+    } catch {
+      /* unreadable too: they stay in the file, and are sent once it works again */
+    }
+    try {
+      conn.db.close();
+    } catch {
+      /* already unusable */
+    }
+    conn = openAbove(opened);
+    triedFileAt = Date.now();
+    console.error(
+      `[buffer] ERROR: cannot write to ${bufferPath} (${errText(why)}). Going on in memory: results are still sent, ` +
+        `but unsent ones will not survive a restart. Trying the file again every minute.`,
+    );
+  }
+
+  function backToTheFile(): void {
+    if (conn.inMemory === null || recoveries > MAX_RECOVERIES || Math.abs(Date.now() - triedFileAt) < TRY_FILE_EVERY_MS) return;
+    triedFileAt = Date.now();
+    let file: Opened | null = null;
+    try {
+      const opened = (file = openFile(bufferPath));
+      opened.db.prepare("INSERT OR REPLACE INTO kept (name, text) VALUES ('room', zeroblob(?))").run(ROOM_BYTES);
+      opened.db.prepare("DELETE FROM kept WHERE name = 'room'").run();
+      const memory = conn.db;
+      opened.db.transaction(() => {
+        opened.db.prepare("DELETE FROM metric_buffer WHERE id <= ?").run(tookOver);
+        copyInto(opened.db, memory);
+      })();
+      conn = openAbove(opened);
+      memory.close();
+      tookOver = 0;
+      console.log(`[buffer] ${bufferPath} can be written again: unsent results are back on disk.`);
+    } catch {
+      try {
+        file?.db.close();
+      } catch {
+        /* already unusable */
+      }
+    }
+  }
 
   // Damage further into the file (a power cut, a failing disk) passes the
   // check at open and fails on every statement after it. Without this the
@@ -195,7 +294,12 @@ export function createBuffer(bufferPath: string, { maxRows }: CreateBufferOption
     try {
       return fn(conn);
     } catch (error) {
-      if (closed || !isCorruptionError(error)) throw error;
+      if (closed) throw error;
+      if (!isCorruptionError(error)) {
+        if (conn.inMemory !== null || !isWriteError(error)) throw error;
+        goOnInMemory(error);
+        return fn(conn);
+      }
       recoveries += 1;
       try {
         conn.db.close();
@@ -209,11 +313,7 @@ export function createBuffer(bufferPath: string, { maxRows }: CreateBufferOption
             `Falling back to a NON-PERSISTENT in-memory buffer — samples will not survive a restart.`,
         );
       }
-      const db = recoveries > MAX_RECOVERIES ? openInMemory() : openDatabase(bufferPath);
-      // Ids go on above the old ones: a batch read from the old file may still
-      // be on its way, and acking it must not delete new rows.
-      db.prepare("INSERT INTO sqlite_sequence (name, seq) VALUES ('metric_buffer', ?)").run(Date.now());
-      conn = connect(db);
+      conn = openAbove(recoveries > MAX_RECOVERIES ? openInMemory(error) : openDatabase(bufferPath));
       return fn(conn);
     }
   }
@@ -233,6 +333,7 @@ export function createBuffer(bufferPath: string, { maxRows }: CreateBufferOption
       return { dropped: 1, size: 0 };
     }
     const json = JSON.stringify(payload);
+    backToTheFile();
     return run((c) => c.enqueueTx(json));
   }
 
@@ -278,7 +379,21 @@ export function createBuffer(bufferPath: string, { maxRows }: CreateBufferOption
     conn.db.close();
   }
 
-  return { enqueue, size, oldestAgeSeconds, batches, ack, keep, kept, close, MAX_ROWS: cap };
+  return {
+    enqueue,
+    size,
+    oldestAgeSeconds,
+    batches,
+    ack,
+    keep,
+    kept,
+    close,
+    MAX_ROWS: cap,
+    path: bufferPath,
+    get inMemory() {
+      return conn.inMemory;
+    },
+  };
 }
 
 let singleton: BufferAccess | null = null;
@@ -307,6 +422,12 @@ const bufferAccess: BufferAccess = {
   },
   get MAX_ROWS(): number {
     return getSingleton().MAX_ROWS;
+  },
+  get path(): string {
+    return getSingleton().path;
+  },
+  get inMemory(): string | null {
+    return getSingleton().inMemory;
   },
 };
 

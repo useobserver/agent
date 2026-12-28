@@ -26,6 +26,8 @@ export interface DrainOptions {
   backoffMinMs?: number;
   backoffMaxMs?: number;
   batchSize?: number;
+  /** Whether Observer can be reached at all. While it can't, no row is to blame. */
+  connected?: () => boolean;
 }
 
 // What the cloud refuses for good (refusedForGood) is acked and dropped.
@@ -51,8 +53,9 @@ const FENCE_WARN_INTERVAL_MS = 5 * 60 * 1_000;
 // ack-and-dropped with an ERROR log so the queue keeps moving (the rest
 // of the batch retries next tick — if the head row was the poison, the
 // remainder now flows). With backoff capped at 5 min, 20 attempts is
-// well over an hour of retrying: a genuine cloud outage loses at most
-// one row per ~hour.
+// well over an hour of retrying. Only failures while the heartbeat gets
+// through count (`connected`): an outage is not the row's fault, and must
+// not cost any.
 export const POISON_PILL_MAX_TRANSIENT_FAILURES = 20;
 
 export function createDrainController(options: DrainOptions): DrainController {
@@ -63,6 +66,7 @@ export function createDrainController(options: DrainOptions): DrainController {
     backoffMinMs = DRAIN_PAUSE_MS,
     backoffMaxMs = RETRY.results.maxWaitMs,
     batchSize = DEFAULT_BATCH_SIZE,
+    connected = () => true,
   } = options;
   if (!buffer) throw new Error("createDrainController: buffer is required");
   if (typeof post !== "function") throw new Error("createDrainController: post is required");
@@ -120,8 +124,8 @@ export function createDrainController(options: DrainOptions): DrainController {
           log("WARN", `Cloud rejected ${rejects.length}/${parsed.length} rows in batch (${sample}).`);
         }
       } catch (error) {
-        const { status } = failureOf((error as { response?: unknown } | null)?.response ?? error);
-        if (refusedForGood(status)) {
+        const { status } = failureOf(error);
+        if (refusedForGood(error)) {
           if (status === 409) {
             const nowMs = Date.now();
             if (nowMs - lastFenceWarnAtMs >= FENCE_WARN_INTERVAL_MS) {
@@ -140,6 +144,11 @@ export function createDrainController(options: DrainOptions): DrainController {
           }
           dropped += parsed.length;
           continue;
+        }
+        failedRounds += 1;
+        if (!connected()) {
+          transientFailures.clear();
+          return { acked, dropped, paused: true };
         }
         // Transient failure — normally retry-with-backoff, but a head row
         // that keeps failing transiently is a poison pill: drop JUST the
@@ -163,7 +172,6 @@ export function createDrainController(options: DrainOptions): DrainController {
           continue;
         }
         transientFailures.set(headId, failures);
-        failedRounds += 1;
         return { acked, dropped, paused: true };
       }
     }

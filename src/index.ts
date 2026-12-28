@@ -1,6 +1,6 @@
 // agent/index.ts — Bun runtime entry point.
 
-// Must stay the first import: it answers `--version` and exits before any other
+// Must stay the first import: it answers `--version` and `--help`, and exits before any other
 // module opens a file or a port.
 import "./version-flag.ts";
 import crypto from "node:crypto";
@@ -8,18 +8,18 @@ import os from "node:os";
 import pkg from "../package.json" with { type: "json" };
 import buffer, { createBuffer } from "./buffer.ts";
 import { createDrainController } from "./drain.ts";
-import { startDashboard, maskEnv, redactUrl } from "./dashboard.ts";
+import { startDashboard, maskEnv } from "./dashboard.ts";
+import { addRun, describeReason, describeSettings, describeTarget, describeUnit, noticesFor, redactUrl } from "./dashboard-view.ts";
 import { getOtlpReceiver } from "./sources/otlp/receiver.ts";
 import sources from "./sources/index.ts";
 import { buildPrometheusHeaders, describePrometheusAuth } from "./sources/prometheus-auth.ts";
 import { describeCustomProbes } from "./sources/custom/registry.ts";
 import { getBuildInfo } from "./build-info.ts";
+import { startCheck, type CheckJob } from "./check-job.ts";
 import { createClockWatch } from "./clock-check.ts";
-import { evaluate } from "./evaluator.ts";
 import { createDefinitionsRefresher } from "./definitions-refresh.ts";
 import { createLastDefinitions } from "./last-definitions.ts";
-import { RETRY, waitBefore, within, withLimit } from "./retry.ts";
-import { scheduleEvery, type ScheduleOptions, type SchedulerHandle } from "./schedule.ts";
+import { RETRY, refusedForGood, waitBefore, within, withLimit } from "./retry.ts";
 import { DEFINITIONS_VERSION_HEADER, HEARTBEAT_RELAY_CLOUD_PATH, type HeartbeatRelayBatch } from "@observer/protocol";
 import {
   createRelayForwarder,
@@ -30,6 +30,7 @@ import {
   type RelayServer,
 } from "./heartbeat-relay.ts";
 import { AGENT_SUSPENDED_CODE, cloudErrorCode, createSuspendedNotice } from "./cloud-errors.ts";
+import { createCloudLink, explainCloudError, foreignAnswer, hostOf, isReceipt, speaksJson, type CloudError } from "./cloud-link.ts";
 import { createJobRunner } from "./jobs/runner.ts";
 import { createProbeTestHandler } from "./jobs/probe-test.ts";
 import { createCloudwatchListMetricsHandler } from "./jobs/cloudwatch-list-metrics.ts";
@@ -41,7 +42,6 @@ import type {
   HeartbeatPayload,
   HeartbeatResponse,
   MetricDefinition,
-  MetricSamplePayload,
 } from "./types.ts";
 
 // Defaults.
@@ -97,11 +97,13 @@ if (skipSslVerification) {
 // and serve the agent its own metric definitions (which choose what it
 // probes and where). Prober mode refuses http outright; the org agent keeps
 // allowing it for local development, but says so loudly.
+let plainHttpCloud = false;
 try {
   const cloud = new URL(CLOUD_SERVER_URL);
   const host = cloud.hostname.replace(/^\[|\]$/g, "");
   const loopback = host === "localhost" || host === "::1" || /^127\./.test(host);
-  if (cloud.protocol === "http:" && !loopback) {
+  plainHttpCloud = cloud.protocol === "http:" && !loopback;
+  if (plainHttpCloud) {
     console.warn(
       "[WARN] CLOUD_SERVER_URL uses plain http:// to a non-local host. The AGENT_KEY and the metric " +
         "definitions travel unencrypted and can be read or replaced in transit. Use https://.",
@@ -112,10 +114,7 @@ try {
 }
 
 if (!PROMETHEUS_SERVER_URL) {
-  console.warn(
-    "[WARN] PROMETHEUS_SERVER_URL not set — prometheus-type metrics will report no_data; " +
-      "active probes (http, tcp, dns, ...) work normally.",
-  );
+  console.log("[INFO] PROMETHEUS_SERVER_URL is not set: Prometheus checks have no data, all others work.");
 }
 // Prometheus auth: explain a misconfiguration once, at boot, by variable
 // name only (values are credentials). Probes report the matching no_data
@@ -152,19 +151,7 @@ const activeSourceTypes = new Set<string>();
 // Updated by the heartbeat loop, drain loop, and probe scheduler. The
 // dashboard reads via getSnapshot(); never mutates.
 
-interface DefinitionState {
-  source_type: string;
-  interval_minutes: number;
-  push_interval_minutes: number;
-  last_status: string | null;
-  last_value: number | null;
-  last_at: string | null;
-  last_reason: string | null;
-  healthy_operation: string | null;
-  healthy_value: number | null;
-  unhealthy_operation: string | null;
-  unhealthy_value: number | null;
-}
+type DefinitionState = Omit<DashboardSnapshot["definitions"][number], "id" | "last_reason_label" | "last_reason_hint">;
 
 const definitionState = new Map<string, DefinitionState>();
 let lastHeartbeatAt: string | null = null;
@@ -173,6 +160,13 @@ let lastHeartbeatError: string | null = null;
 let lastPostAt: string | null = null;
 let lastPostOk: boolean | null = null;
 let lastPostError: string | null = null;
+// Why the last results were not taken, while the connection itself works.
+let sendProblem: string | null = null;
+let definitionsFrom: DashboardSnapshot["cloud"]["definitions_from"] = null;
+let definitionsAt: string | null = null;
+let definitionsProblem: string | null = null;
+let definitionsSaid: string | null = null;
+let clockOffset: number | null = null;
 let lastPromProbeAt: string | null = null;
 let lastPromProbeOutcome: "success" | "no_data" | "error" | null = null;
 
@@ -183,12 +177,11 @@ const counters = {
   pushes: 0,
   errors: 0,
   dropped: 0,
+  refused: 0,
 };
 
-// Ring buffer of recent log lines for the dashboard's log pane.
-// Capped to keep memory bounded and stay aligned with the dashboard's
-// "last N" pane size.
-const RECENT_LOGS_CAP = 50;
+// The latest log lines, for the dashboard.
+const RECENT_LOGS_CAP = 100;
 const recentLogs: Array<{ timestamp: string; level: string; message: string }> = [];
 
 function pushRecentLog(level: string, message: string): void {
@@ -198,42 +191,106 @@ function pushRecentLog(level: string, message: string): void {
   }
 }
 
-function getSnapshot(): DashboardSnapshot {
+// A damaged queue must not take the whole page with it: the page is where one
+// goes to see what is wrong.
+function queueState(): DashboardSnapshot["queue"] {
+  let depth: number | null = null;
+  let oldest: number | null = null;
+  try {
+    depth = buffer.size();
+    oldest = buffer.oldestAgeSeconds();
+  } catch {
+    /* null: can't be read */
+  }
   return {
+    depth,
+    oldest_age_seconds: oldest,
+    capacity: buffer.MAX_ROWS,
+    drain_backoff_ms: drainController.currentBackoffMs(),
+    path: buffer.path,
+    on_disk: buffer.inMemory === null,
+  };
+}
+
+function otlpState(): DashboardSnapshot["otlp"] {
+  const stats = getOtlpReceiver()?.stats();
+  if (!stats) return null;
+  return {
+    listening: stats.listen_addr,
+    bearer_required: stats.bearer_required,
+    data_points_received: stats.data_points_received,
+    data_points_dropped: stats.data_points_dropped,
+    rejected_auth: stats.requests_rejected_auth,
+    rejected_payload: stats.requests_rejected_payload,
+    streams: stats.unique_streams,
+  };
+}
+
+function getSnapshot(): DashboardSnapshot {
+  const now = Date.now();
+  const queue = queueState();
+  const link = cloudLink.state();
+  const build = getBuildInfo();
+  return {
+    now: new Date(now).toISOString(),
+    notices: noticesFor({
+      now,
+      link,
+      sendProblem,
+      waiting: queue.depth,
+      dropped: counters.dropped,
+      refused: counters.refused,
+      queueInMemory: buffer.inMemory,
+      queuePath: buffer.path,
+      clockOffsetS: clockOffset,
+      keptList: definitionsFrom === "last_run",
+      definitionsProblem,
+      tlsVerificationOff: skipSslVerification,
+      plainHttp: plainHttpCloud,
+    }),
     process: {
       agent_started_at: AGENT_STARTED_AT,
       uptime_seconds: Math.floor(process.uptime()),
       memory_rss_mb: process.memoryUsage().rss / 1_048_576,
       version: AGENT_VERSION,
+      build: build.channel,
+      commit: build.commit ?? null,
       bun_version: typeof Bun !== "undefined" ? Bun.version : "unknown",
+      platform: `${process.platform} ${process.arch}`,
       pid: process.pid,
       hostname: os.hostname(),
     },
     counters: { ...counters },
     config: maskEnv(process.env),
-    queue: {
-      depth: buffer.size(),
-      oldest_age_seconds: buffer.oldestAgeSeconds(),
-      capacity: buffer.MAX_ROWS,
-      drain_backoff_ms: drainController.currentBackoffMs(),
-    },
+    settings: describeSettings(process.env),
+    queue,
     cloud: {
       cloud_server_url: redactUrl(CLOUD_SERVER_URL),
       last_heartbeat_at: lastHeartbeatAt,
       last_heartbeat_ok: lastHeartbeatOk,
       last_heartbeat_error: lastHeartbeatError,
+      last_ok_at: link.last_ok_at,
+      down_since: link.down_since,
       last_post_at: lastPostAt,
       last_post_ok: lastPostOk,
       last_post_error: lastPostError,
+      definitions_from: definitionsFrom,
+      definitions_at: definitionsAt,
+      clock_offset_seconds: clockOffset,
     },
     prometheus: {
       server_url: redactUrl(PROMETHEUS_SERVER_URL),
       last_probe_outcome: lastPromProbeOutcome,
       last_probe_at: lastPromProbeAt,
     },
-    definitions: Array.from(definitionState.entries()).map(([id, s]) => ({ id, ...s })),
+    definitions: Array.from(definitionState.entries()).map(([id, s]) => {
+      const reason = describeReason(s.last_reason);
+      return { id, ...s, last_reason_label: reason?.label ?? null, last_reason_hint: reason?.hint ?? null };
+    }),
     active_source_types: [...activeSourceTypes],
-    recent_logs: recentLogs.slice(-20),
+    recent_logs: [...recentLogs],
+    otlp: otlpState(),
+    custom_probes: describeCustomProbes().map((p) => p.name),
     heartbeat_relay: relaySnapshot(),
   };
 }
@@ -244,8 +301,9 @@ function formatLogMessage(level: string, message: string): string {
   return `[${new Date().toISOString()}] [${level}] ${message}`;
 }
 
-const log = async (level: string, message: string): Promise<void> => {
-  pushRecentLog(level, message);
+/** `onPage`: what the dashboard shows instead of the line; null for nothing, because it says so elsewhere. */
+const log = async (level: string, message: string, onPage: string | null = message): Promise<void> => {
+  if (onPage !== null) pushRecentLog(level, onPage);
   if (level === "ERROR") {
     console.error(formatLogMessage(level, message));
   } else {
@@ -332,7 +390,7 @@ async function cloudFetch(path: string, init: RequestInit = {}): Promise<Respons
     { what: "The call to Observer", signal: init.signal, untilRead: true },
   );
   if (res.status >= 300 && res.status < 400) {
-    console.warn(`[WARN] cloud responded ${res.status} redirect for ${path} — not followed (Agent-Key not re-sent).`);
+    console.warn(`[WARN] cloud responded ${res.status} redirect for ${path}: not followed (Agent-Key not re-sent).`);
     // Discard the unread body so the connection can be reused promptly.
     res.body?.cancel().catch(() => {});
     const err = new Error(`HTTP ${res.status} redirect (not followed)`) as Error & { status?: number };
@@ -347,11 +405,16 @@ async function cloudFetch(path: string, init: RequestInit = {}): Promise<Respons
     } else {
       res.body?.cancel().catch(() => {});
     }
-    const err = new Error(code ? `HTTP ${res.status} ${code}` : `HTTP ${res.status}`) as Error & { status?: number; code?: string };
+    const err: CloudError = new Error(code ? `HTTP ${res.status} ${code}` : `HTTP ${res.status}`);
     err.status = res.status;
     if (code) err.code = code;
+    if (!speaksJson(res)) err.foreign = true;
     if (code === AGENT_SUSPENDED_CODE) suspendedNotice.note();
     throw err;
+  }
+  if (res.status !== 204 && !speaksJson(res)) {
+    res.body?.cancel().catch(() => {});
+    throw foreignAnswer(res.status);
   }
   suspendedNotice.reset();
   return res;
@@ -368,7 +431,7 @@ async function fetchMetricDefinitions(): Promise<{ definitions: MetricDefinition
   // Clouds that predate the change signal omit the header; the refresher
   // then falls back to the heartbeat version / periodic poll.
   const version = res.headers.get(DEFINITIONS_VERSION_HEADER);
-  log("INFO", `Successfully fetched metric definitions (${data.length})`);
+  log("INFO", `Successfully fetched metric definitions (${data.length})`, `The list of checks arrived: ${data.length === 1 ? "1 check" : `${data.length} checks`}.`);
   return { definitions: data as MetricDefinition[], version: version && version.length > 0 ? version : null };
 }
 
@@ -384,17 +447,27 @@ const postBatchToCloud = async (payloads: unknown[]): Promise<unknown> => {
     // so the drain can log server-side rejects. Older clouds return an array
     // of inserted rows — json() still succeeds and the drain ignores it.
     let body: unknown = null;
+    let whole = true;
     try {
       body = await res.json();
     } catch {
-      // 200 with an unparseable body is still a successful post.
+      // Observer's answer, cut off on the way: the results did arrive.
+      whole = false;
     }
-    counters.pushes += payloads.length;
+    if (whole && !isReceipt(body)) throw foreignAnswer(res.status);
+    const refused = (body as { rejected?: unknown } | null)?.rejected;
+    const refusedCount = Array.isArray(refused) ? refused.length : 0;
+    counters.pushes += payloads.length - refusedCount;
+    counters.refused += refusedCount;
     lastPostAt = new Date().toISOString();
     lastPostOk = true;
     lastPostError = null;
+    sendProblem = null;
     return body;
   } catch (error) {
+    // The fence has its own words (key_in_use); these results are dropped.
+    if (refusedForGood(error) && (error as CloudError).status !== 409) counters.refused += payloads.length;
+    sendProblem = (await explainCloudError(error, CLOUD_SERVER_URL)).title;
     lastPostAt = new Date().toISOString();
     lastPostOk = false;
     lastPostError = error instanceof Error ? error.message : String(error);
@@ -402,8 +475,8 @@ const postBatchToCloud = async (payloads: unknown[]): Promise<unknown> => {
   }
 };
 
-const sendMetricsToCloudServer = (metricData: MetricSamplePayload): void => {
-  const { size, dropped } = buffer.enqueue(metricData);
+const enqueueResult = (sample: unknown): void => {
+  const { size, dropped } = buffer.enqueue(sample);
   if (dropped > 0) {
     counters.dropped += dropped;
     log("ERROR", `Queue cap reached: dropped ${dropped} oldest rows. Cap=${buffer.MAX_ROWS}. Depth=${size}.`);
@@ -414,15 +487,27 @@ const drainController = createDrainController({
   buffer,
   post: (payloads) => postBatchToCloud(payloads),
   log: (level, msg) => log(level, msg),
+  connected: () => cloudLink.state().problem === null,
 });
 
-const runDrainLoop = (controller: DrainController, label: string): void => {
+interface DrainLoop {
+  /** Send what waits within seconds, not after the long pause of an outage. */
+  wake(): void;
+}
+
+// Every agent notices within the same half minute that Observer is back. Their
+// queues must not all arrive in the same second.
+const WAKE_SPREAD_MS = 5_000;
+
+const runDrainLoop = (controller: DrainController, label: string): DrainLoop => {
   // Ticks in a row that THREW (corrupt buffer, closed DB). drainOnce's own
   // backoff only grows on the transient-post path, so a persistently-throwing
   // tick would otherwise hot-loop at 1s, spamming an error (and, with
   // BROADCAST_LOGS, a cloud POST) every second.
   let thrown = 0;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   const tick = async (): Promise<void> => {
+    timer = null;
     try {
       await controller.drainOnce();
       thrown = 0;
@@ -432,16 +517,31 @@ const runDrainLoop = (controller: DrainController, label: string): void => {
       thrown += 1;
     }
     const jitter = Math.random() * 500;
-    setTimeout(tick, controller.currentBackoffMs() + (thrown ? waitBefore(RETRY.results, thrown) : 0) + jitter);
+    timer = setTimeout(tick, controller.currentBackoffMs() + (thrown ? waitBefore(RETRY.results, thrown) : 0) + jitter);
   };
   tick();
+  return {
+    wake() {
+      controller.resetBackoff();
+      // No timer: it is sending right now.
+      if (!timer) return;
+      clearTimeout(timer);
+      timer = setTimeout(tick, Math.random() * WAKE_SPREAD_MS);
+    },
+  };
 };
 
-const startDrainLoop = (): void => runDrainLoop(drainController, "Buffer");
+const drainLoops: DrainLoop[] = [];
 
 // ───────────────────────── Heartbeat ─────────────────────────────────
 
 const watchClock = createClockWatch((level, message) => void log(level, message));
+
+const cloudLink = createCloudLink({
+  log: (level, message) => void log(level, message),
+  host: hostOf(CLOUD_SERVER_URL),
+  waiting: () => buffer.size(),
+});
 
 const sendHeartbeat = async (): Promise<void> => {
   try {
@@ -480,7 +580,7 @@ const sendHeartbeat = async (): Promise<void> => {
       hostname: os.hostname(),
     };
     const res = await cloudFetch("/api/agent/heartbeat", { method: "POST", body: JSON.stringify(payload) });
-    watchClock(res.headers.get("date"));
+    clockOffset = watchClock(res.headers.get("date"));
     lastHeartbeatAt = new Date().toISOString();
     lastHeartbeatOk = true;
     lastHeartbeatError = null;
@@ -494,12 +594,19 @@ const sendHeartbeat = async (): Promise<void> => {
     } catch {
       body = null;
     }
+    if (body?.fenced) {
+      // A second agent runs with this key and started later: its results count, not ours.
+      cloudLink.failed(await explainCloudError({ status: 409 }, CLOUD_SERVER_URL));
+      return;
+    }
+    if (cloudLink.ok()) for (const loop of [...drainLoops, definitionsRefresher]) loop.wake();
     definitionsRefresher.noteRemoteVersion(body?.definitions_version);
   } catch (error) {
     lastHeartbeatAt = new Date().toISOString();
     lastHeartbeatOk = false;
     lastHeartbeatError = error instanceof Error ? error.message : String(error);
-    if (isVerbose) log("WARN", "Heartbeat failed: " + lastHeartbeatError);
+    if (isVerbose) log("WARN", "Heartbeat failed: " + lastHeartbeatError, null);
+    cloudLink.failed(await explainCloudError(error, CLOUD_SERVER_URL));
   }
 };
 
@@ -643,42 +750,19 @@ function probeLabel(definition: MetricDefinition): string {
   return `${definition.source_type} metric=${definition.id}`;
 }
 
-const schedule = (minutes: number, fn: () => Promise<void>, opts: ScheduleOptions = {}): SchedulerHandle =>
-  scheduleEvery(minutes, fn, {
-    ...opts,
-    onError: (e) => {
-      const msg = e instanceof Error ? e.message : String(e);
-      log("ERROR", `scheduled task error: ${msg}`);
-    },
-  });
+/** The check's name as people know it, safe for a log line. An older cloud doesn't send it. */
+function checkName(definition: MetricDefinition): string | null {
+  const title = typeof definition.title === "string" ? definition.title.replace(/[\p{Cc}\p{Cf}]+/gu, " ").trim() : "";
+  return title ? title.slice(0, 120) : null;
+}
 
-// Per-metric scheduled jobs + dedup state. Entries survive definition
-// refreshes when the probe-relevant fields are unchanged (see
-// definitionHash) — tearing timers down every refresh resets their
-// phase, and any interval longer than the refresh period would never
-// fire at all (interval_agent_push is 10-60 min vs the 5-min refresh:
-// forced push never ran; broken queries stayed frozen at their last
+// Per-metric scheduled jobs. Entries survive definition refreshes when the
+// probe-relevant fields are unchanged (see definitionHash): tearing timers down
+// every refresh resets their phase, and any interval longer than the refresh
+// period would never fire at all (interval_agent_push is 10-60 min vs the 5-min
+// refresh: forced push never ran; broken queries stayed frozen at their last
 // pushed status).
-interface MetricJobEntry {
-  defHash: string;
-  pollingJob: SchedulerHandle;
-  pushJob: SchedulerHandle;
-  /**
-   * lastStatus: what was last queued (dedup). retired: the definition changed
-   * or went away. A probe still running at that moment must not report: its
-   * verdict belongs to the old definition, it can land after the new job's
-   * first result, and with the new job seeing no change of its own it would
-   * stand until the next forced push.
-   */
-  state: { lastStatus: string | null; retired: boolean };
-}
-const metricJobs = new Map<string, MetricJobEntry>();
-
-function retireJobs(entry: MetricJobEntry): void {
-  entry.state.retired = true;
-  entry.pollingJob.stop();
-  entry.pushJob.stop();
-}
+const metricJobs = new Map<string, { defHash: string; job: CheckJob }>();
 
 // Fingerprint of every field that affects probing or evaluation. Title
 // or description edits don't churn jobs; interval, config, threshold,
@@ -696,6 +780,60 @@ function definitionHash(d: MetricDefinition): string {
     d.unhealthy_operation ?? null,
     d.unhealthy_value ?? null,
   ]);
+}
+
+function startCheckFor(definition: MetricDefinition): CheckJob {
+  const { id } = definition;
+  const label = probeLabel(definition);
+  const nameNow = (): string => {
+    const title = definitionState.get(id)?.title;
+    return title ? `"${title}"` : label;
+  };
+  return startCheck(definition, {
+    read: () => sources.execute(definition, sourceEnv()),
+    send: enqueueResult,
+    reasonFor: classifyNoDataReason,
+    onRun: () => {
+      counters.evaluations += 1;
+      if (isVerbose) log("INFO", `Fetching metric: ${label}`, null);
+    },
+    onResult: (ev, elapsedMs) => {
+      const s = definitionState.get(id);
+      if (!s) return;
+      const before = s.last_status;
+      const reason = ev.status === "no_data" ? (ev.reason ?? "no_data") : null;
+      const changed = before !== ev.status || s.last_reason !== reason;
+      s.last_status = ev.status;
+      s.last_value = ev.value;
+      s.last_at = ev.timestamp;
+      s.last_reason = reason;
+      s.recent = addRun(s.recent, ev.status);
+      if (s.source_type === "prometheus") {
+        lastPromProbeAt = ev.timestamp;
+        lastPromProbeOutcome = reason ? "no_data" : "success";
+      }
+      if (reason) {
+        // Only the latest reason is stored cloud-side; the log is the history
+        // needed to diagnose transient failures. The console reads this line
+        // (_agents-next/lines.ts): keep its shape.
+        log(
+          "WARN",
+          `no_data: ${label} reason=${reason} elapsed_ms=${elapsedMs}${s.title ? ` name="${s.title}"` : ""}`,
+          changed ? `${nameNow()} has no data: ${describeReason(reason)?.label}.` : null,
+        );
+      } else if (changed && (before !== null || ev.status !== "healthy")) {
+        const value = `${ev.value}${s.unit ? ` ${s.unit}` : ""}`;
+        const was = before === null ? "" : `, was ${before === "no_data" ? "without data" : before}`;
+        log("INFO", `${nameNow()} is ${ev.status} (${value})${was}.`);
+      }
+    },
+    onError: (what, error) => {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (what === "run") handleError(`Unexpected throw from probe ${label}: ${msg}`, error);
+      else if (what === "send") handleError(`The result of ${nameNow()} could not be queued: ${msg}`, error);
+      else handleError(`scheduled task error: ${msg}`, error);
+    },
+  });
 }
 
 // Reconcile running probe jobs with the definitions the cloud returned.
@@ -720,203 +858,38 @@ const applyDefinitions = async (metricDefinitions: MetricDefinition[]): Promise<
 
   const seenIds = new Set<string>();
   for (const definition of metricDefinitions) {
-    const {
-      id,
-      interval,
-      interval_agent_push,
-      healthy_operation,
-      healthy_value,
-      unhealthy_operation,
-      unhealthy_value,
-    } = definition;
-
+    const { id } = definition;
     seenIds.add(id);
+
+    // What the dashboard shows of it follows every refresh: a new name does not
+    // restart the check.
+    const known = definitionState.get(id);
+    definitionState.set(id, {
+      last_status: known?.last_status ?? null,
+      last_value: known?.last_value ?? null,
+      last_at: known?.last_at ?? null,
+      last_reason: known?.last_reason ?? null,
+      recent: known?.recent ?? "",
+      title: checkName(definition),
+      source_type: definition.source_type ?? "prometheus",
+      target: describeTarget(definition),
+      unit: describeUnit(definition),
+      interval_minutes: definition.interval,
+      push_interval_minutes: definition.interval_agent_push,
+      healthy_operation: (definition.healthy_operation as string) ?? null,
+      healthy_value: definition.healthy_value != null ? Number(definition.healthy_value) : null,
+      unhealthy_operation: (definition.unhealthy_operation as string) ?? null,
+      unhealthy_value: definition.unhealthy_value != null ? Number(definition.unhealthy_value) : null,
+    });
 
     // Diff-based rebuild: identical probe-relevant fields → keep the
     // running jobs (timer phase + dedup state intact). Only changed
     // definitions get torn down and recreated.
-    const hash = definitionHash(definition);
+    const defHash = definitionHash(definition);
     const existing = metricJobs.get(id);
-    if (existing && existing.defHash === hash) {
-      continue;
-    }
-    if (existing) {
-      retireJobs(existing);
-      metricJobs.delete(id);
-    }
-    const thresholdFields = {
-      healthy_operation: (healthy_operation as string) ?? null,
-      healthy_value: healthy_value != null ? Number(healthy_value) : null,
-      unhealthy_operation: (unhealthy_operation as string) ?? null,
-      unhealthy_value: unhealthy_value != null ? Number(unhealthy_value) : null,
-    };
-    if (!definitionState.has(id)) {
-      definitionState.set(id, {
-        source_type: definition.source_type ?? "prometheus",
-        interval_minutes: interval,
-        push_interval_minutes: interval_agent_push,
-        last_status: null,
-        last_value: null,
-        last_at: null,
-        last_reason: null,
-        ...thresholdFields,
-      });
-    } else {
-      const s = definitionState.get(id)!;
-      s.source_type = definition.source_type ?? "prometheus";
-      s.interval_minutes = interval;
-      s.push_interval_minutes = interval_agent_push;
-      s.healthy_operation = thresholdFields.healthy_operation;
-      s.healthy_value = thresholdFields.healthy_value;
-      s.unhealthy_operation = thresholdFields.unhealthy_operation;
-      s.unhealthy_value = thresholdFields.unhealthy_value;
-    }
-
-    const state: MetricJobEntry["state"] = { lastStatus: null, retired: false };
-    const label = probeLabel(definition);
-    const runProbe = () => sources.execute(definition, sourceEnv());
-
-    const recordOutcome = (status: string, value: number | null, ts: string, reason: string | null): void => {
-      const s = definitionState.get(id);
-      if (!s) return;
-      s.last_status = status;
-      s.last_value = value;
-      s.last_at = ts;
-      s.last_reason = reason;
-      if (definition.source_type === "prometheus" || !definition.source_type) {
-        lastPromProbeAt = ts;
-        lastPromProbeOutcome = status === "no_data" ? "no_data" : "success";
-      }
-    };
-
-    // Evaluates immediately (jittered) so a new/changed metric — and
-    // every metric after an agent restart — reports within seconds
-    // instead of one full interval later. Later runs are spread over the
-    // interval (see schedule.ts).
-    const pollingJob = schedule(
-      interval,
-      async () => {
-        counters.evaluations += 1;
-        log("INFO", `Fetching metric: ${label}`);
-        try {
-          const probeStartedAt = Date.now();
-          const result = await runProbe();
-          if (state.retired) return;
-          // Single evaluation entry point: handles no_data, null, and
-          // non-finite values uniformly (non-finite → no_data, never a
-          // spurious "degraded"). Replaces the inline evaluateStatus + casts.
-          const ev = evaluate(definition, result);
-          if (ev.status === "no_data") {
-            // Only the latest reason is stored cloud-side; the log is the
-            // history needed to diagnose transient failures.
-            log("WARN", `no_data: ${label} reason=${ev.reason ?? "no_data"} elapsed_ms=${Date.now() - probeStartedAt}`);
-            recordOutcome("no_data", ev.value, ev.timestamp, ev.reason ?? null);
-            if (state.lastStatus !== "no_data") {
-              // Enqueue BEFORE updating dedup state — if the buffer
-              // throws (full disk, corrupt db), lastStatus must not
-              // claim a row that was never queued.
-              sendMetricsToCloudServer({
-                metric_id: id,
-                value: 0,
-                timestamp: ev.timestamp,
-                status: "no_data",
-                reason: ev.reason ?? "no_data",
-              });
-              state.lastStatus = "no_data";
-            }
-            return;
-          }
-          recordOutcome(ev.status, ev.value, ev.timestamp, null);
-          if (ev.status !== state.lastStatus || state.lastStatus === null) {
-            sendMetricsToCloudServer({
-              metric_id: id,
-              value: ev.value ?? 0,
-              timestamp: ev.timestamp,
-              status: ev.status,
-            });
-            state.lastStatus = ev.status;
-          }
-        } catch (error) {
-          if (state.retired) return;
-          const msg = error instanceof Error ? error.message : String(error);
-          handleError(`Unexpected throw from probe ${label}: ${msg}`, error);
-          if (state.lastStatus !== "no_data") {
-            // Guarded: a second throw here (enqueue on a broken
-            // buffer) must not escape to scheduleEvery's catch and
-            // must not corrupt dedup state.
-            try {
-              sendMetricsToCloudServer({
-                metric_id: id,
-                value: 0,
-                timestamp: new Date().toISOString(),
-                status: "no_data",
-                reason: classifyNoDataReason(error),
-              });
-              state.lastStatus = "no_data";
-            } catch (enqueueError) {
-              const m2 = enqueueError instanceof Error ? enqueueError.message : String(enqueueError);
-              handleError(`Failed to enqueue no_data verdict for ${label}: ${m2}`, enqueueError);
-            }
-          }
-        }
-      },
-      { immediate: true },
-    );
-
-    // Forced push: the cloud-staleness keepalive. MUST emit a row on
-    // every tick — value or not, throw or not — because the cloud's
-    // freshness window (classifyMetricFreshness) is keyed off this
-    // cadence; a silent tick reads as a dead agent.
-    const pushJob = schedule(interval_agent_push, async () => {
-      try {
-        const probeStartedAt = Date.now();
-        const result = await runProbe();
-        if (state.retired) return;
-        const ev = evaluate(definition, result);
-        if (ev.status === "no_data") {
-          log("WARN", `no_data: ${label} reason=${ev.reason ?? "no_data"} elapsed_ms=${Date.now() - probeStartedAt}`);
-          recordOutcome("no_data", ev.value, ev.timestamp, ev.reason ?? null);
-          sendMetricsToCloudServer({
-            metric_id: id,
-            value: 0,
-            timestamp: ev.timestamp,
-            status: "no_data",
-            reason: ev.reason ?? "no_data",
-          });
-          state.lastStatus = "no_data";
-          return;
-        }
-        recordOutcome(ev.status, ev.value, ev.timestamp, null);
-        sendMetricsToCloudServer({
-          metric_id: id,
-          value: ev.value ?? 0,
-          timestamp: ev.timestamp,
-          status: ev.status,
-        });
-        state.lastStatus = ev.status;
-      } catch (error) {
-        if (state.retired) return;
-        const msg = error instanceof Error ? error.message : String(error);
-        handleError(`Unexpected throw from probe ${label}: ${msg}`, error);
-        // Still emit — forced push refreshes even without a value.
-        // Guarded so a broken buffer can't double-fault out of the job.
-        try {
-          sendMetricsToCloudServer({
-            metric_id: id,
-            value: 0,
-            timestamp: new Date().toISOString(),
-            status: "no_data",
-            reason: classifyNoDataReason(error),
-          });
-          state.lastStatus = "no_data";
-        } catch (enqueueError) {
-          const m2 = enqueueError instanceof Error ? enqueueError.message : String(enqueueError);
-          handleError(`Failed to enqueue forced-push verdict for ${label}: ${m2}`, enqueueError);
-        }
-      }
-    });
-
-    metricJobs.set(id, { defHash: hash, pollingJob, pushJob, state });
+    if (existing?.defHash === defHash) continue;
+    existing?.job.retire();
+    metricJobs.set(id, { defHash, job: startCheckFor(definition) });
   }
 
   // Drop definitions that disappeared from the cloud: stop their
@@ -925,7 +898,7 @@ const applyDefinitions = async (metricDefinitions: MetricDefinition[]): Promise<
   // are logged but never block the polling tick.
   for (const [id, entry] of [...metricJobs.entries()]) {
     if (!seenIds.has(id)) {
-      retireJobs(entry);
+      entry.job.retire();
       metricJobs.delete(id);
       definitionState.delete(id);
       sources.disposeForMetric(id).catch((e: unknown) => {
@@ -940,6 +913,31 @@ const applyDefinitions = async (metricDefinitions: MetricDefinition[]): Promise<
 // start, and the 5-minute backstop (see definitions-refresh.ts). A fetch
 // failure never exits: the cloud may be transiently unreachable, heartbeat
 // and dashboard stay up, and the operator sees the error on the dashboard.
+async function noteDefinitionsError(error: unknown): Promise<void> {
+  counters.errors += 1;
+  const problem = await explainCloudError(error, CLOUD_SERVER_URL);
+  definitionsProblem = problem.title;
+  if (isVerbose) log("WARN", `The list of checks could not be read: ${error instanceof Error ? error.message : String(error)}`);
+  // When the heartbeat fails the same way, the log has the whole story already;
+  // before the first one is answered, it is about to. The next try is at most
+  // minutes away, and says nothing new either.
+  const link = cloudLink.state();
+  if (link.problem ? link.problem.code === problem.code : link.last_ok_at === null) return;
+  if (definitionsSaid === problem.title) return;
+  definitionsSaid = problem.title;
+  log("WARN", `The list of checks could not be read. ${problem.title}. ${problem.text}`);
+}
+
+async function startKeptDefinitions(error: unknown): Promise<void> {
+  if (haveDefinitions) return;
+  const kept = lastDefinitions.after(error);
+  if (!kept) return;
+  haveDefinitions = true;
+  definitionsFrom = "last_run";
+  log("WARN", `Starting with the last run's list of checks (${kept.length}) until Observer sends the current one.`);
+  await applyDefinitions(kept);
+}
+
 const lastDefinitions = createLastDefinitions({ buffer, cloudUrl: CLOUD_SERVER_URL, agentKey: AGENT_KEY });
 let haveDefinitions = false;
 
@@ -948,6 +946,10 @@ const definitionsRefresher = createDefinitionsRefresher({
     const { definitions, version } = await fetchMetricDefinitions();
     await applyDefinitions(definitions);
     haveDefinitions = true;
+    definitionsFrom = "observer";
+    definitionsAt = new Date().toISOString();
+    definitionsProblem = null;
+    definitionsSaid = null;
     try {
       lastDefinitions.save(definitions);
     } catch (error) {
@@ -956,14 +958,9 @@ const definitionsRefresher = createDefinitionsRefresher({
     return { count: definitions.length, version };
   },
   onError: (error) => {
-    const msg = error instanceof Error ? error.message : String(error);
-    handleError("Error fetching metric definitions: " + msg, error);
-    if (haveDefinitions) return;
-    const kept = lastDefinitions.after(error);
-    if (!kept) return;
-    haveDefinitions = true;
-    log("WARN", `Starting with the last run's list of checks (${kept.length}) until Observer sends the current one.`);
-    applyDefinitions(kept).catch((e: unknown) => handleError("Could not start the kept checks: " + (e instanceof Error ? e.message : String(e)), e));
+    noteDefinitionsError(error)
+      .then(() => startKeptDefinitions(error))
+      .catch((e: unknown) => handleError("Could not start the kept checks: " + (e instanceof Error ? e.message : String(e)), e));
   },
   log: (level, message) => {
     log(level, message);
@@ -1030,7 +1027,7 @@ function startHeartbeatRelay(): void {
       log: relayLog,
     });
     relayServer = startRelayServer(relayConfig, relayHandler.handle);
-    runDrainLoop(relayDrain, "Heartbeat relay");
+    drainLoops.push(runDrainLoop(relayDrain, "Heartbeat relay"));
     log(
       "INFO",
       `Heartbeat relay listening on http://${relayServer.hostname}:${relayServer.port}/heartbeat/<token> ` +
@@ -1044,7 +1041,16 @@ function startHeartbeatRelay(): void {
 
 // ───────────────────────── Boot ──────────────────────────────────────
 
-startDrainLoop();
+// A mistake in one check, or in a database driver it uses, must not end all the
+// others: without these, one promise nobody waits for stops the whole agent.
+process.on("unhandledRejection", (error) => {
+  handleError(`Unexpected error, the agent goes on: ${error instanceof Error ? error.message : String(error)}`, error);
+});
+process.on("uncaughtException", (error) => {
+  handleError(`Unexpected error, the agent goes on: ${error.message}`, error);
+});
+
+drainLoops.push(runDrainLoop(drainController, "Buffer"));
 startHeartbeatLoop();
 jobRunner.start();
 // CloudWatch work poller starts lazily from applyDefinitions when a
@@ -1056,7 +1062,11 @@ if (ENABLE_DEBUG_DASHBOARD !== "false") {
     log("INFO", `Debug dashboard listening on http://${dash.hostname}:${dash.port}`);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
-    handleError("Failed to start debug dashboard: " + msg, error);
+    const taken = (error as { code?: unknown } | null)?.code === "EADDRINUSE";
+    handleError(
+      `Failed to start debug dashboard: ${msg}` + (taken ? " Another program, or a second agent, uses that port. Set DEBUG_DASHBOARD_PORT to a free one. The agent runs on without its dashboard." : ""),
+      error,
+    );
   }
 } else {
   log("INFO", "Debug dashboard disabled (ENABLE_DEBUG_DASHBOARD=false).");
@@ -1082,9 +1092,7 @@ async function shutdown(signal: string): Promise<void> {
   } catch {
     /* already stopped */
   }
-  for (const entry of metricJobs.values()) {
-    retireJobs(entry);
-  }
+  for (const entry of metricJobs.values()) entry.job.retire();
   metricJobs.clear();
   try {
     // Bounded: a hung dispose (wedged OTLP listener close) must not

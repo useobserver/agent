@@ -169,7 +169,7 @@ describe("drain controller — cloud-outage simulation", () => {
     buf.enqueue({ metric_id: "bad2" });
     const post = async () => {
       const err = new Error("400");
-      err.response = { status: 400 };
+      err.status = 400;
       throw err;
     };
     const ctrl = createDrainController({ buffer: buf, post, backoffMinMs: 1, backoffMaxMs: 8 });
@@ -227,7 +227,7 @@ describe("drain controller — poison-pill dead-letter", () => {
     const post = async (payloads) => {
       if (payloads.some((p) => p.metric_id === "poison")) {
         const err = new Error("500");
-        err.response = { status: 500 };
+        err.status = 500;
         throw err;
       }
       sent.push(...payloads);
@@ -266,6 +266,31 @@ describe("drain controller — poison-pill dead-letter", () => {
     expect(errLog.message).toContain("500");
   });
 
+  it("an outage costs no row: failures count only while the heartbeat gets through", async () => {
+    buf = createBuffer(bufferPath);
+    buf.enqueue({ metric_id: "a" });
+    let online = false;
+    const post = async () => {
+      if (!online) throw new Error("offline");
+    };
+    const ctrl = createDrainController({ buffer: buf, post, backoffMinMs: 1, backoffMaxMs: 4, connected: () => online });
+    for (let i = 0; i < POISON_PILL_MAX_TRANSIENT_FAILURES * 3; i += 1) expect((await ctrl.drainOnce()).dropped).toBe(0);
+    expect(ctrl.currentBackoffMs()).toBeGreaterThan(1);
+    online = true;
+    expect((await ctrl.drainOnce()).acked).toBe(1);
+  });
+
+  it("a proxy's own 400 drops nothing: only Observer can refuse a result", async () => {
+    buf = createBuffer(bufferPath);
+    buf.enqueue({ metric_id: "a" });
+    const post = async () => {
+      throw Object.assign(new Error("HTTP 400"), { status: 400, foreign: true });
+    };
+    const ctrl = createDrainController({ buffer: buf, post, backoffMinMs: 1, backoffMaxMs: 4 });
+    expect(await ctrl.drainOnce()).toEqual({ acked: 0, dropped: 0, paused: true });
+    expect(buf.size()).toBe(1);
+  });
+
   it("counter clears on success: recovery before the cap acks the row, no drop", async () => {
     buf = createBuffer(bufferPath);
     buf.enqueue({ metric_id: "m1" });
@@ -273,7 +298,7 @@ describe("drain controller — poison-pill dead-letter", () => {
     const post = async () => {
       if (!cloudUp) {
         const err = new Error("503");
-        err.response = { status: 503 };
+        err.status = 503;
         throw err;
       }
     };

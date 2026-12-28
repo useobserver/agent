@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createBuffer } from "../src/buffer.ts";
+import { foreignAnswer } from "../src/cloud-link.ts";
 import { createLastDefinitions } from "../src/last-definitions.ts";
 import type { MetricDefinition } from "../src/types.ts";
 
@@ -42,6 +43,13 @@ describe("the last list of checks", () => {
       expect(last.after(status())).toBeNull();
       buffer.close();
     }
+  });
+
+  it("is still used when a login page or a proxy says no in Observer's place", () => {
+    const { buffer, last } = open("foreign.db");
+    last.save(list);
+    for (const s of [401, 403]) expect(last.after(foreignAnswer(s))).toEqual(list);
+    buffer.close();
   });
 
   it("belongs to one key on one server", () => {

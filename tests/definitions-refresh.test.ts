@@ -304,6 +304,22 @@ describe("resilience", () => {
     expect(h.refresher.state().consecutiveFailures).toBe(0);
   });
 
+  it("reads the list at once when the connection is back, once", async () => {
+    const h = harness({ count: 1, version: "v1" });
+    await h.refresher.start();
+    h.next.fail = true;
+    await h.clock.advance(3 * STEADY_INTERVAL_MS);
+    const { fetches, consecutiveFailures } = h.refresher.state();
+    expect(consecutiveFailures).toBeGreaterThan(1);
+    h.next.fail = false;
+    h.refresher.wake();
+    await h.clock.advance(MIN_GAP_MS);
+    expect(h.refresher.state()).toMatchObject({ fetches: fetches + 1, consecutiveFailures: 0 });
+    h.refresher.wake(); // nothing failed since: nothing to do
+    await h.clock.advance(MIN_GAP_MS);
+    expect(h.refresher.state().fetches).toBe(fetches + 1);
+  });
+
   it("stop() cancels every pending timer", async () => {
     const h = harness({ count: 0 });
     await h.refresher.start();

@@ -24,7 +24,8 @@
 // heartbeat): an agent that started without a connection has nothing to do, or
 // only an old list, and must not wait minutes once the cloud is back. Worst
 // case ~4 req/min, well under the cloud's per-agent rate limit on the
-// definitions route.
+// definitions route. The first heartbeat that works after an outage ends the
+// waiting (wake).
 
 import { RETRY, waitBefore } from "./retry.ts";
 
@@ -75,6 +76,9 @@ export interface DefinitionsRefresher {
   /** Feed `definitions_version` from a heartbeat response. Anything that
    *  is not a non-empty string (absent field, older cloud) is ignored. */
   noteRemoteVersion(version: unknown): void;
+  /** The connection is back after an outage: a list that could not be read
+   *  meanwhile is read now, not when its long wait is over. */
+  wake(): void;
   state(): DefinitionsRefresherState;
 }
 
@@ -201,7 +205,12 @@ export function createDefinitionsRefresher(opts: DefinitionsRefresherOptions): D
       const changed = version !== remoteVersion;
       remoteVersion = version;
       if (!needsFetch()) return;
-      if (changed) opts.log?.("INFO", "Metric definitions changed on the cloud; re-fetching.");
+      if (changed && appliedVersion !== null) opts.log?.("INFO", "Metric definitions changed on the cloud; re-fetching.");
+      requestSoon();
+    },
+    wake() {
+      if (failures === 0) return;
+      failures = 0;
       requestSoon();
     },
     state() {

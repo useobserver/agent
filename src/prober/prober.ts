@@ -637,7 +637,7 @@ export function createProber(
       return;
     }
     void res.body?.cancel().catch(() => {});
-    if (!refusedForGood(res.status)) {
+    if (!refusedForGood(res)) {
       backoff(`HTTP ${res.status}`);
       return;
     }

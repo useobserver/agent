@@ -9,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { AGENT_ENV } from "@observer/protocol";
 import { buildInfo } from "../scripts/build-binary.mjs";
 import { computeSourceHash } from "../src/build-info";
 
@@ -35,6 +36,16 @@ it("a checkout answers --version too", () => {
   expect(run.exitCode).toBe(0);
   expect(readdirSync(cwd)).toEqual([]);
   rmSync(cwd, { recursive: true });
+});
+
+it("answers --help without a key", () => {
+  for (const flag of ["--help", "-h"]) {
+    const run = Bun.spawnSync([process.execPath, join(ROOT, "src/index.ts"), flag], { env: { PATH: process.env.PATH } });
+    const text = run.stdout.toString();
+    expect(text).toContain("AGENT_KEY=obs_live_... observer-agent");
+    for (const [name] of text.matchAll(/^ {2}[A-Z_]{5,}(?= )/gm)) expect(AGENT_ENV.map((e) => e.name)).toContain(name.trim());
+    expect(run.exitCode).toBe(0);
+  }
 });
 
 describe("compiled binary", () => {

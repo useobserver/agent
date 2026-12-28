@@ -3,7 +3,7 @@
 // policy for each kind of call. tests/retry-one-procedure.test.ts keeps every
 // other file from growing its own.
 
-import type { RetryPolicy } from "@observer/retry";
+import { failureOf, type RetryPolicy } from "@observer/retry";
 
 export * from "@observer/retry";
 
@@ -28,7 +28,12 @@ export const RETRY = {
 // 404), and of course 429 and every 5xx.
 const REFUSED = new Set([400, 409, 413, 422]);
 
-/** Observer refused these results for good: drop them, and don't send them again. */
-export function refusedForGood(status: number | null | undefined): boolean {
-  return status != null && REFUSED.has(status);
+/**
+ * Observer refused these results for good: drop them, and don't send them again.
+ * The same status from something in between (a proxy's own "bad request" page)
+ * says nothing about the results.
+ */
+export function refusedForGood(error: unknown): boolean {
+  const { status } = failureOf(error);
+  return status != null && REFUSED.has(status) && (error as { foreign?: unknown }).foreign !== true;
 }

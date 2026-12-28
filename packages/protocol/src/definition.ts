@@ -30,6 +30,9 @@ export type SourceType = (typeof AGENT_SOURCE_TYPES)[number];
 
 export interface MetricDefinition {
   id: string;
+  // The check's name in Observer, for the agent's own dashboard and log. Agents
+  // before 1.10.0 ignore it; clouds before that don't send it.
+  title?: string;
   source_type?: SourceType;
   source_config?: Record<string, unknown>;
   query?: string;

@@ -1,6 +1,6 @@
 # observer-agent
 
-![Version: 0.1.0](https://img.shields.io/badge/Version-0.1.0-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 1.7.3](https://img.shields.io/badge/AppVersion-1.7.3-informational?style=flat-square)
+![Version: 0.1.8](https://img.shields.io/badge/Version-0.1.8-informational?style=flat-square) ![Type: application](https://img.shields.io/badge/Type-application-informational?style=flat-square) ![AppVersion: 1.10.0](https://img.shields.io/badge/AppVersion-1.10.0-informational?style=flat-square)
 
 Observer Agent. Runs your checks inside your network and sends the results to Observer.
 
@@ -22,6 +22,29 @@ One agent key = one release. The chart always runs one replica.
 The agent keeps results it could not send yet in a local queue on a
 PersistentVolumeClaim at `/data`. Set `persistence.enabled=false` on clusters
 without a storage class; the queue is then lost when the pod restarts.
+
+## Is it working?
+
+The agent serves a page about itself: whether it reaches Observer, your checks
+with their last results, and what to do when something is wrong.
+
+```sh
+kubectl port-forward deploy/observer-agent 10101 -n observability
+```
+
+Then open <http://127.0.0.1:10101>.
+
+## Upgrade
+
+Use the same values as at the install:
+
+```sh
+helm upgrade observer-agent oci://ghcr.io/useobserver/charts/observer-agent \
+  -n observability --set existingSecret.name=observer-agent
+```
+
+Results that wait to be sent stay on the volume. What changed in the agent is in its
+[changelog](https://github.com/useobserver/agent/blob/main/CHANGELOG.md).
 
 ## Probe secrets
 
@@ -77,7 +100,7 @@ Kubernetes: `>=1.29.0-0`
 | image.repository | string | `"ghcr.io/useobserver/agent"` | Agent image repository. |
 | image.tag | string | `""` | Image tag. Empty uses the chart's appVersion. |
 | imagePullSecrets | list | `[]` | Pull secrets for a private mirror of the image. |
-| livenessProbe | object | `{"initialDelaySeconds":15,"periodSeconds":30,"timeoutSeconds":5,"failureThreshold":3}` | Liveness probe timings. The probe runs the image's own Bun against /healthz. |
+| livenessProbe | object | `{"failureThreshold":3,"initialDelaySeconds":15,"periodSeconds":30,"timeoutSeconds":5}` | Liveness probe timings. The probe runs the image's own Bun against /healthz. |
 | logLevel | string | `"WARN"` | Lowest log level sent to Observer when broadcastLogs is on (LOG_BROADCAST_LEVEL). |
 | nameOverride | string | `""` | Override the chart name in resource names. |
 | networkPolicy.enabled | bool | `false` | Create a NetworkPolicy. Egress: DNS, TCP 443 anywhere, plus extraEgress. Ingress: only the relay and OTLP ports, when enabled. |
@@ -87,7 +110,7 @@ Kubernetes: `>=1.29.0-0`
 | otlp.port | int | `4318` | OTLP/HTTP port. |
 | otlp.service.annotations | object | `{}` | Service annotations for the OTLP receiver. |
 | otlp.service.type | string | `"ClusterIP"` | Service type for the OTLP receiver. |
-| otlp.tokenSecret | object | `{"name":"","key":"token"}` | Secret holding the bearer token senders must present (OBSERVER_OTLP_BEARER_TOKEN). |
+| otlp.tokenSecret | object | `{"key":"token","name":""}` | Secret holding the bearer token senders must present (OBSERVER_OTLP_BEARER_TOKEN). |
 | persistence.accessModes | list | `["ReadWriteOnce"]` | Access modes of the claim. |
 | persistence.enabled | bool | `true` | Keep the local queue on a PersistentVolumeClaim at /data. false: emptyDir (queued results are lost on restart). |
 | persistence.existingClaim | string | `""` | Use an existing claim instead of creating one. |
@@ -95,21 +118,21 @@ Kubernetes: `>=1.29.0-0`
 | persistence.storageClass | string | `""` | Storage class. Empty: the cluster default. |
 | podAnnotations | object | `{}` | Extra pod annotations. |
 | podLabels | object | `{}` | Extra pod labels. Azure workload identity needs azure.workload.identity/use: "true". |
-| podSecurityContext | object | `{"runAsNonRoot":true,"runAsUser":65532,"runAsGroup":65532,"fsGroup":65532,"seccompProfile":{"type":"RuntimeDefault"}}` | Pod security context. |
+| podSecurityContext | object | `{"fsGroup":65532,"runAsGroup":65532,"runAsNonRoot":true,"runAsUser":65532,"seccompProfile":{"type":"RuntimeDefault"}}` | Pod security context. |
 | priorityClassName | string | `""` | Pod priority class. |
 | prometheus.basicAuth.enabled | bool | `false` | Use basic auth against Prometheus (PROMETHEUS_BASIC_AUTH_ENABLED). |
-| prometheus.basicAuth.passwordSecret | object | `{"name":"","key":"password"}` | Secret holding the basic auth password (PROMETHEUS_PASSWORD). |
+| prometheus.basicAuth.passwordSecret | object | `{"key":"password","name":""}` | Secret holding the basic auth password (PROMETHEUS_PASSWORD). |
 | prometheus.basicAuth.username | string | `""` | Basic auth user name. |
-| prometheus.bearerTokenSecret | object | `{"name":"","key":"token"}` | Secret holding a bearer token for Prometheus (PROMETHEUS_BEARER_TOKEN). Not together with basic auth. |
-| prometheus.headersSecret | object | `{"name":"","key":"headers"}` | Secret holding extra request headers as JSON (PROMETHEUS_HEADERS). |
+| prometheus.bearerTokenSecret | object | `{"key":"token","name":""}` | Secret holding a bearer token for Prometheus (PROMETHEUS_BEARER_TOKEN). Not together with basic auth. |
+| prometheus.headersSecret | object | `{"key":"headers","name":""}` | Secret holding extra request headers as JSON (PROMETHEUS_HEADERS). |
 | prometheus.tenantId | string | `""` | Tenant id sent as X-Scope-OrgID, for Mimir, Cortex or Thanos (PROMETHEUS_TENANT_ID). |
 | prometheus.url | string | `""` | Prometheus base URL for prometheus metrics (PROMETHEUS_SERVER_URL). Empty: no Prometheus. |
 | proxy.http | string | `""` | HTTP_PROXY for outbound calls. |
 | proxy.https | string | `""` | HTTPS_PROXY for outbound calls. |
-| proxy.noProxy | string | `""` | NO_PROXY. List hostnames: cluster CIDRs are not supported by NO_PROXY. |
-| readinessProbe | object | `{"initialDelaySeconds":5,"periodSeconds":15,"timeoutSeconds":5,"failureThreshold":3}` | Readiness probe timings. |
-| resources | object | `{"requests":{"cpu":"50m","memory":"96Mi"},"limits":{"memory":"256Mi"}}` | Container resources. |
-| securityContext | object | `{"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]}}` | Container security context. |
+| proxy.noProxy | string | `""` | NO_PROXY: hosts, domain suffixes, IPs and CIDR ranges that bypass the proxy, for example ".svc,10.0.0.0/8". |
+| readinessProbe | object | `{"failureThreshold":3,"initialDelaySeconds":5,"periodSeconds":15,"timeoutSeconds":5}` | Readiness probe timings. |
+| resources | object | `{"limits":{"memory":"256Mi"},"requests":{"cpu":"50m","memory":"96Mi"}}` | Container resources. |
+| securityContext | object | `{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"readOnlyRootFilesystem":true}` | Container security context. |
 | serviceAccount.annotations | object | `{}` | ServiceAccount annotations. Workload identity: EKS (IRSA) eks.amazonaws.com/role-arn, GKE iam.gke.io/gcp-service-account, Azure azure.workload.identity/client-id. |
 | serviceAccount.automountToken | bool | `false` | Mount the Kubernetes API token. The agent does not call the Kubernetes API. |
 | serviceAccount.create | bool | `true` | Create a ServiceAccount. |

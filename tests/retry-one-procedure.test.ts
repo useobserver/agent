@@ -11,7 +11,7 @@ const files = readdirSync(SRC, { recursive: true, encoding: "utf8" })
   .map((p) => ({ path: relative(SRC, join(SRC, p)), code: withoutComments(readFileSync(join(SRC, p), "utf8")) }));
 
 const RULES: { what: string; instead: string; found: RegExp; except?: string[] }[] = [
-  { what: "its own time limit", instead: "withLimit, within or startLimit", found: /AbortSignal\.timeout\(|Promise\.race\(|new AbortController\(/ },
+  { what: "its own time limit", instead: "withLimit, within or startLimit", found: /AbortSignal\.timeout\(|Promise\.race\(|new AbortController\(/, except: ["dashboard-page.ts"] }, // the page's own script, in the reader's browser
   { what: "its own backoff", instead: "waitBefore with a policy", found: /\*\s*2\s*\*\*|Math\.pow\(2,/, except: ["sources/otlp/decode.ts"] }, // a histogram's bucket bounds
   { what: "its own sleep", instead: "sleep from src/retry.ts", found: /new Promise(<[^>]*>)?\(\((\w+)\)\s*=>\s*setTimeout\(\2,/ },
   {
@@ -23,6 +23,7 @@ const RULES: { what: string; instead: string; found: RegExp; except?: string[] }
       "definitions-refresh.ts", // starts the next fetch; the wait comes from waitBefore
       "jobs/runner.ts", // starts the next poll; the same
       "index.ts", // starts the next drain; the same
+      "dashboard-page.ts", // the page's own script, in the reader's browser
       "prober/main.ts", // ends the process when stopping takes too long
       // A socket's limit is part of what the check measures, and ends the socket itself.
       "sources/tcp.ts",

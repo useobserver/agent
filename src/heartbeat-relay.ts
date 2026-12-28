@@ -299,6 +299,9 @@ export function startRelayServer(
     hostname: config.host,
     // Never serve Bun's development error page (stack traces, paths).
     development: false,
+    // With `development: false` Bun lets a second process listen on the same
+    // port, and each request goes to one of the two at random.
+    reusePort: false,
     // Only the first 10 KB of a body is read and kept (like the cloud's
     // public URL); this just bounds what Bun accepts on the socket at all.
     maxRequestBodySize: 16 * 1024 * 1024,

@@ -28,6 +28,8 @@ const AUDITED_DYNAMIC_READS = new Set([
   "sources/elasticsearch.ts",
   // Renders an allow-listed, masked env view on the debug dashboard.
   "dashboard.ts",
+  // Names from AGENT_ENV only; secrets as "set", without their value.
+  "dashboard-view.ts",
 ]);
 
 function walk(dir: string): string[] {

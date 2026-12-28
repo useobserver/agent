@@ -7,6 +7,7 @@
 // could measure a changed check by its old rules first.
 
 import { createHash } from "node:crypto";
+import type { CloudError } from "./cloud-link.ts";
 import { failureOf } from "./retry.ts";
 import type { BufferAccess, MetricDefinition } from "./types.ts";
 
@@ -27,9 +28,11 @@ export function createLastDefinitions(opts: { buffer: Pick<BufferAccess, "keep" 
       opts.buffer.keep(NAME, JSON.stringify({ owner, definitions }));
     },
     after(error) {
-      // Observer answered that this key may not have the list.
+      // Observer answered that this key may not have the list. A login page or a
+      // proxy in between answers 401 and 403 too: that says nothing about the key.
       const { status } = failureOf(error);
-      if (status === 401 || status === 403) refused = true;
+      const foreign = (error as CloudError | undefined)?.foreign === true;
+      if ((status === 401 || status === 403) && !foreign) refused = true;
       if (refused) return null;
       const text = opts.buffer.kept(NAME);
       if (!text) return null;

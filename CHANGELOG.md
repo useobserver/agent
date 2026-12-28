@@ -5,9 +5,36 @@ The image tags `1`, `1.x` and `latest` track the newest 1.x release.
 
 ## Unreleased
 
-- The agent says in its log when its host's clock is more than 90 seconds off, and Observer shows it on the agent's page. Before, a host whose clock was wrong had its readings refused or shown as delayed, and nothing said why.
-- An agent that restarts while Observer cannot be reached goes on with the checks from its last run and keeps the results until the connection is back. Before, it measured nothing until then. The list is kept in the file that holds unsent results, so keep that file on a volume (`BUFFER_PATH`).
-- An agent that starts without a connection asks for its checks every 30 seconds until it has them. Before, the wait grew to five minutes, so it could stay idle for minutes after the connection was back.
+## 1.10.0 (2026-12-28)
+
+This release is about trust: you can see at a glance whether the agent works, and it loses fewer results when the network or the machine lets it down. There is nothing to change when you upgrade. Settings, ports and image tags stay the same.
+
+### A new page on port 10101
+
+The agent's own page was a list of counters. It now answers the questions you open it with.
+
+- **Is it working?** The top of the page shows the way from your checks through the agent to Observer, and which part is broken. A refused key, a login page or proxy in the way, a wrong clock or a full disk is named in plain words, with what to do about it.
+- **What are my checks doing?** Every check is listed by its name, with what it looks at, its last value and status and its last 30 runs. A check without data says why, and what to try.
+- **What happened?** The last lines of the log that matter.
+
+You can now open the page from another machine in a browser: set `DEBUG_DASHBOARD_HOST` and `DEBUG_DASHBOARD_TOKEN` as before, and type the token as the password. If you read `/api/state` from a script, everything you use is still there.
+
+### Fewer lost results
+
+- After an outage, waiting results are sent within seconds of the connection coming back. Before, it could take up to five minutes.
+- A long outage no longer costs results. Before, the oldest one was dropped every hour or two.
+- An agent that restarts while Observer cannot be reached goes on with the checks from its last run. Before, it measured nothing until the connection was back. The list is kept in the file with the unsent results (`BUFFER_PATH`), so keep that file on a volume.
+- A login page or proxy that answers "OK" in Observer's place is no longer taken for Observer. Before, results it swallowed were gone.
+- A full or read-only disk no longer stops the agent. It keeps unsent results in memory, says so, and goes back to the file when it can.
+- An unexpected error inside one check no longer stops all the others.
+- A second agent started on the same machine by mistake is told that the port is taken. Before, both answered on it in turns.
+
+### A log you can read
+
+- The log says when the agent is connected, when the connection is lost and why, and when it is back. An outage is a few lines, not one line per try, and a long one is said again every hour with how many results wait.
+- Checks appear by their names. A line is written when a status changes, instead of one for every reading, and a check without data says why. `VERBOSE=true` brings the line for every reading back.
+- When the host's clock is more than 90 seconds off, the log says so, and Observer shows it on the agent's page in the console. Before, readings were refused or shown as delayed and nothing said why.
+- `observer-agent --help` prints how to start the agent. Before, it answered that `AGENT_KEY` is missing.
 
 ## 1.9.1 (2026-12-26)
 

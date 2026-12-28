@@ -1,11 +1,15 @@
 # docker-compose.yml — Observer agent.
 #
-# Runs the published image. Provide an .env file with at least AGENT_KEY
-# (see README). CLOUD_SERVER_URL defaults to https://use.observer, and
-# PROMETHEUS_SERVER_URL is optional (only needed for prometheus metrics).
+# 1. Put the agent's key in a file named .env next to this one:
+#      AGENT_KEY=obs_live_...
+# 2. docker compose up -d
+# 3. docker compose logs: "Connected to Observer" means it works.
 #
-# The `:1` tag tracks the latest 1.x release. Pin an exact version
-# (e.g. `:1.6.0`) if you want upgrades to be explicit.
+# Every other setting is optional and goes in .env too (README, Configuration).
+# To upgrade: docker compose pull && docker compose up -d
+#
+# The `:1` tag is the latest 1.x release. Name an exact version instead (the
+# Releases page lists them) if you want to choose when to upgrade.
 #
 # To build from source instead, replace `image:` with:
 #   build:
@@ -19,21 +23,21 @@ services:
     env_file:
       - .env
     restart: unless-stopped
-    # Unsent samples queue in SQLite at BUFFER_PATH, which the image sets to
-    # /data/observer-agent-buffer.db. Keep /data on a volume so the queue
-    # survives the container being recreated (e.g. on upgrade).
+    # Results that could not be sent yet wait in a file on /data. Keep the
+    # volume, so they survive the container being replaced on an upgrade.
     volumes:
       - observer-agent-buffer:/data
 
-    # --- Debug dashboard (optional) ---------------------------------
-    # The dashboard binds 127.0.0.1 inside the container, so publishing
-    # the port alone will not reach it. To expose it, set in your .env:
-    #   ENABLE_DEBUG_DASHBOARD=true
+    # --- The agent's own page (optional) ----------------------------
+    # Shows the checks, their last results and what is wrong, if anything
+    # is. It listens inside the container only, so publishing the port is
+    # not enough. Set both of these in .env:
     #   DEBUG_DASHBOARD_HOST=0.0.0.0
-    #   DEBUG_DASHBOARD_TOKEN=<a long random token>
-    # then publish the port:
+    #   DEBUG_DASHBOARD_TOKEN=<a long random password>
+    # publish the port, then open http://localhost:10101. The browser asks
+    # for a password: that is the token, with any user name.
     # ports:
-    #   - "10101:10101"
+    #   - "127.0.0.1:10101:10101"
 
     # --- Heartbeat relay (optional) ---------------------------------
     # Lets jobs without internet access report heartbeat checks through
@@ -53,16 +57,15 @@ services:
     #   - NET_RAW
 
     # --- Restricted networks (optional) -----------------------------
-    # Proxy + custom-CA support. These are honored by the Bun runtime
-    # (verified on Bun 1.4.4). Prefer setting the proxy vars in .env;
-    # the CA bundle must be mounted into the container. See the
-    # "Restricted networks" section of the README.
+    # Proxy and your own CA. The proxy settings can go in .env too; the CA
+    # file has to be mounted into the container. See "Restricted networks"
+    # in the README.
     # environment:
     #   - HTTPS_PROXY=http://proxy.corp:3128
     #   - HTTP_PROXY=http://proxy.corp:3128
-    #   # internal probe targets bypass the proxy (no CIDR support):
-    #   - NO_PROXY=prometheus.internal,.corp.local
-    #   # TLS-inspecting proxy CA (do NOT use SKIP_SSL_VERIFICATION):
+    #   # your own services, which the proxy should not see:
+    #   - NO_PROXY=prometheus.internal,.corp.local,10.0.0.0/8
+    #   # the CA of a proxy that inspects TLS (never SKIP_SSL_VERIFICATION):
     #   - NODE_EXTRA_CA_CERTS=/etc/observer/corp-ca.pem
     # and add to the volumes list above:
     #   - ./corp-ca.pem:/etc/observer/corp-ca.pem:ro

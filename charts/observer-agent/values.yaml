@@ -67,7 +67,7 @@ proxy:
   https: ""
   # -- HTTP_PROXY for outbound calls.
   http: ""
-  # -- NO_PROXY. List hostnames: cluster CIDRs are not supported by NO_PROXY.
+  # -- NO_PROXY: hosts, domain suffixes, IPs and CIDR ranges that bypass the proxy, for example ".svc,10.0.0.0/8".
   noProxy: ""
 
 persistence:

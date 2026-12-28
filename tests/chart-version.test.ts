@@ -40,6 +40,14 @@ describe("Helm chart version", () => {
     expect(images.map((i) => i.image)).toEqual([`${AGENT_RUNTIME.image}:${chart.appVersion}`]);
   });
 
+  // The README is made by helm-docs from values.yaml and Chart.yaml: it still
+  // named agent 1.7.3 at 1.9.1, because nobody ran it again.
+  it("the chart's README names the same versions", () => {
+    const readme = readFileSync(join(CHART, "README.md"), "utf8");
+    expect(readme).toContain(`![Version: ${chart.version}]`);
+    expect(readme).toContain(`![AppVersion: ${chart.appVersion}]`);
+  });
+
   it("the probes run AGENT_RUNTIME.healthExec", () => {
     const helpers = readFileSync(join(CHART, "templates", "_helpers.tpl"), "utf8");
     expect(helpers).toContain(JSON.stringify(AGENT_RUNTIME.healthExec));

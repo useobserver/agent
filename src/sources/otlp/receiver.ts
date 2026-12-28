@@ -298,6 +298,8 @@ export function createOtlpReceiver(opts: OtlpReceiverOptions): OtlpReceiverHandl
         fetch: handleRequest,
         // No development error page (stack traces, paths) for a failed request.
         development: false,
+        // Which Bun would take as leave to share the port with a second agent.
+        reusePort: false,
         error: () => new Response("internal error", { status: 500 }),
         // Server-layer bound on request buffering. Before this, a
         // chunked body with no Content-Length was fully buffered by

@@ -6,7 +6,7 @@
 // F13: /api/state degrades to a minimal JSON 500 when the snapshot
 // provider throws, instead of surfacing a stack trace / killing the page.
 import { describe, expect, it } from "bun:test";
-import { maskEnv, startDashboard } from "../src/dashboard";
+import { maskEnv, mayRead, startDashboard } from "../src/dashboard";
 
 describe("dashboard env masking", () => {
   it("fully masks a 9-char value (old rule leaked 8 of 9 chars)", () => {
@@ -71,7 +71,7 @@ describe("dashboard /api/state resilience", () => {
 
 // Audit 2026-11-10: the Prometheus URL reached the page with its password,
 // and any Host header was served (readable through DNS rebinding).
-import { redactUrl } from "../src/dashboard";
+import { redactUrl } from "../src/dashboard-view";
 
 describe("dashboard redaction and Host check", () => {
   it("strips userinfo, query and fragment from shown URLs", () => {
@@ -92,6 +92,42 @@ describe("dashboard redaction and Host check", () => {
       expect(local.status).toBe(200);
     } finally {
       dash.stop();
+    }
+  });
+});
+
+describe("who may read the dashboard", () => {
+  const token = "t0ken:with colon";
+  const basic = (user, pass) => `Basic ${Buffer.from(`${user}:${pass}`).toString("base64")}`;
+
+  it("takes the token as a bearer token, or as the password a browser asks for", () => {
+    expect(mayRead(`Bearer ${token}`, token)).toBe(true);
+    expect(mayRead(basic("", token), token)).toBe(true);
+    expect(mayRead(basic("anyone", token), token)).toBe(true);
+    for (const wrong of [null, "", token, "Bearer", "Bearer x", basic(token, ""), basic("", "x"), "Basic !!!", `Digest ${token}`]) {
+      expect(mayRead(wrong, token)).toBe(false);
+    }
+    expect(mayRead("Bearer ", "")).toBe(false);
+  });
+
+  it("asks a browser for the password on another address than loopback", async () => {
+    const before = process.env.DEBUG_DASHBOARD_TOKEN;
+    process.env.DEBUG_DASHBOARD_TOKEN = token;
+    const dash = startDashboard({ port: 0, hostname: "0.0.0.0", state: { getSnapshot: () => ({ now: "x" }) } });
+    try {
+      const url = `http://127.0.0.1:${dash.port}`;
+      const refused = await fetch(url);
+      expect(refused.status).toBe(401);
+      expect(refused.headers.get("www-authenticate")).toStartWith("Basic ");
+      expect((await fetch(`${url}/healthz`)).status).toBe(200);
+      const page = await fetch(url, { headers: { authorization: basic("", token) } });
+      expect(page.status).toBe(200);
+      expect(page.headers.get("content-security-policy")).toContain("default-src 'none'");
+      expect(await (await fetch(`${url}/api/state`, { headers: { authorization: `Bearer ${token}` } })).json()).toEqual({ now: "x" });
+    } finally {
+      dash.stop();
+      if (before === undefined) delete process.env.DEBUG_DASHBOARD_TOKEN;
+      else process.env.DEBUG_DASHBOARD_TOKEN = before;
     }
   });
 });

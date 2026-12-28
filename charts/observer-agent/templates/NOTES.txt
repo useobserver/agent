@@ -7,7 +7,7 @@ The Observer Agent is starting in namespace {{ .Release.Namespace }}.
      kubectl get pods -n {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }}
      kubectl logs -f deploy/{{ include "observer-agent.fullname" . }} -n {{ .Release.Namespace }}
 
-3. Open the agent's local dashboard:
+3. Open the agent's own page. It shows the checks and says what is wrong, if anything is:
      kubectl port-forward deploy/{{ include "observer-agent.fullname" . }} 10101 -n {{ .Release.Namespace }}
    then visit http://127.0.0.1:10101
 
