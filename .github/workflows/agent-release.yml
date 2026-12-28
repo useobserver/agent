@@ -111,41 +111,30 @@ jobs:
             echo "::error::CHANGELOG.md has no section for $VERSION"
             exit 1
           fi
-          cat >> release-notes.md <<'NOTES'
+          sed "s/__VERSION__/$VERSION/g" >> release-notes.md <<'NOTES'
 
-          Standalone Bun-compiled agent binaries. No runtime install
-          required on the target host. Each binary embeds the Bun
-          runtime + every dependency.
+          ## Install or upgrade
 
-          ## Download
+          - **Linux and macOS:** `curl -fsSL https://use.observer/install.sh | sh`. It asks for the agent's key the first time, and keeps it on an upgrade.
+          - **Docker:** `docker pull ghcr.io/useobserver/agent:__VERSION__`, then start the container again. The tag `1` always names the newest 1.x release.
+          - **Kubernetes:** run `helm upgrade` with the values you installed with. The chart is `oci://ghcr.io/useobserver/charts/observer-agent`.
 
-          | Platform        | File                                  |
-          |-----------------|---------------------------------------|
-          | Linux x64       | `observer-agent-linux-x64`            |
-          | Linux arm64     | `observer-agent-linux-arm64`          |
-          | macOS x64       | `observer-agent-darwin-x64`           |
-          | macOS arm64     | `observer-agent-darwin-arm64`         |
-          | Windows x64     | `observer-agent-windows-x64.exe`      |
-          | Install script  | `install.sh` (Linux, macOS)           |
+          Every other way to install it is in the [README](https://github.com/useobserver/agent#install).
 
-          Verify with `sha256sum -c SHA256SUMS.txt`.
+          ## Files
 
-          ## Usage
+          One file for each system, with nothing else to install.
 
-          ```sh
-          chmod +x observer-agent-linux-x64
-          AGENT_KEY=obs_live_... \
-          CLOUD_SERVER_URL=https://use.observer \
-          ./observer-agent-linux-x64
-          ```
+          | System | File |
+          |---|---|
+          | Linux, Intel or AMD | `observer-agent-linux-x64` |
+          | Linux, ARM | `observer-agent-linux-arm64` |
+          | macOS, Apple silicon | `observer-agent-darwin-arm64` |
+          | macOS, Intel | `observer-agent-darwin-x64` |
+          | Windows | `observer-agent-windows-x64.exe` |
+          | Install script | `install.sh` |
 
-          `PROMETHEUS_SERVER_URL` is optional; set it only for
-          `prometheus` metrics. The `icmp` source needs `ping` and
-          `CAP_NET_RAW` on the host.
-
-          Runtime args can be forwarded to the embedded Bun runtime
-          via `BUN_OPTIONS`:
-          <https://bun.com/docs/bundler/executables#runtime-arguments-via-bun_options>
+          To check a download, put `SHA256SUMS.txt` next to it and run `sha256sum -c SHA256SUMS.txt --ignore-missing`.
           NOTES
 
       - name: Create GitHub Release
@@ -153,7 +142,7 @@ jobs:
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ github.ref_name }}
-          name: Observer agent ${{ steps.version.outputs.tag }}
+          name: Observer Agent ${{ steps.version.outputs.tag }}
           body_path: release-notes.md
           # An rc tag is a GitHub pre-release and never becomes releases/latest,
           # which the console's binary snippets and install.sh download.
