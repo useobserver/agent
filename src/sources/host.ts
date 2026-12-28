@@ -17,6 +17,7 @@ import os from "node:os";
 import type { ProbeResult, ProbeSource } from "../types.ts";
 import { HostConfigSchema, type HostConfig } from "@observer/probe-config";
 import { validateWithSchema } from "./_validate.ts";
+import { sleep } from "../retry.ts";
 
 export function validateConfig(config: unknown): null | string {
   return validateWithSchema(HostConfigSchema, config);
@@ -24,7 +25,6 @@ export function validateConfig(config: unknown): null | string {
 
 const isLinux = process.platform === "linux";
 const ts = (): string => new Date().toISOString();
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 const round = (n: number, dp = 1): number => {
   const f = 10 ** dp;
   return Math.round(n * f) / f;

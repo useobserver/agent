@@ -14,7 +14,7 @@
 
 import dnsModule from "node:dns";
 import { checkTargetHost, classifyIp, parseIPv4, parseIPv6 } from "@observer/probe-config";
-import { withDeadline } from "../deadline.ts";
+import { withLimit } from "../retry.ts";
 
 export const DEFAULT_PROBER_DNS_SERVERS = ["1.1.1.1", "8.8.8.8"];
 const DNS_TIMEOUT_MS = 3_000;
@@ -108,8 +108,8 @@ export function createResolver(servers: string[]): ResolveFn {
     // Trailing dot: absolute name, no search-domain expansion.
     const fq = name.endsWith(".") ? name : `${name}.`;
     const [a, aaaa] = await Promise.allSettled([
-      withDeadline(r.resolve4(fq), DNS_DEADLINE_MS, "dns A lookup"),
-      withDeadline(r.resolve6(fq), DNS_DEADLINE_MS, "dns AAAA lookup"),
+      withLimit(DNS_DEADLINE_MS, () => r.resolve4(fq), { what: "The A lookup" }),
+      withLimit(DNS_DEADLINE_MS, () => r.resolve6(fq), { what: "The AAAA lookup" }),
     ]);
     // Both lookups failed, and not with "this name has no such record": the
     // resolver itself is failing (timeout, refused, SERVFAIL). Throw, so the

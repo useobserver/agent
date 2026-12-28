@@ -5,7 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { createServer, type Server } from "node:http";
 import type net from "node:net";
 import { PROBER_HEALTH_HEADER, formatProberHealth, parseProberHealth, type ProberCheck } from "@observer/protocol";
-import { withDeadline, DeadlineError } from "../src/deadline";
+import { TimeLimitError, withLimit } from "../src/retry";
 import { createProber, proberNetworkOk, type ProberConfig } from "../src/prober/prober";
 import { bunAtLeast } from "../src/prober/main";
 import { proberHttp, type ProberDeps } from "../src/prober/sources";
@@ -48,17 +48,17 @@ function checksResponse(checks: ProberCheck[]) {
   });
 }
 
-describe("withDeadline", () => {
-  it("rejects with DeadlineError when the promise never settles", async () => {
-    const err = await withDeadline(new Promise(() => {}), 20, "x").catch((e) => e);
-    expect(err).toBeInstanceOf(DeadlineError);
+describe("withLimit", () => {
+  it("rejects with TimeLimitError when the promise never settles", async () => {
+    const err = await withLimit(20, () => new Promise(() => {})).catch((e) => e);
+    expect(err).toBeInstanceOf(TimeLimitError);
     expect(err.code).toBe("ETIMEDOUT");
   });
   it("passes a value through and swallows a late rejection", async () => {
-    expect(await withDeadline(Promise.resolve(7), 50)).toBe(7);
+    expect(await withLimit(50, () => Promise.resolve(7))).toBe(7);
     let late!: (e: Error) => void;
     const p = new Promise((_, rej) => (late = rej));
-    await withDeadline(p, 10).catch(() => {});
+    await withLimit(10, () => p).catch(() => {});
     late(new Error("late"));
     await tick(5);
   });
@@ -211,7 +211,7 @@ describe("network self-check", () => {
       dialTarget: () => ({ ip: "127.0.0.1", family: 4, port }),
     };
     const controls = ["http://hang.example.com/", "http://ok.example.com/"];
-    expect(await withDeadline(proberNetworkOk(deps, controls), 3_000)).toBe(true);
+    expect(await withLimit(3_000, () => proberNetworkOk(deps, controls))).toBe(true);
   });
   it("fails when DNS is broken, even though an IP would answer", async () => {
     const deps: ProberDeps = {

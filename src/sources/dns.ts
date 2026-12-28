@@ -5,6 +5,7 @@ import type { ProbeResult, ProbeSource } from "../types.ts";
 import { DnsConfigSchema, parseIPv4, parseIPv6, type DnsConfig } from "@observer/probe-config";
 import { validateWithSchema } from "./_validate.ts";
 import { classifyNetError } from "./net-errors.ts";
+import { withLimit } from "../retry.ts";
 
 type RecordType = "A" | "AAAA" | "CNAME" | "MX" | "TXT" | "NS" | "SRV" | "CAA" | "PTR";
 
@@ -77,18 +78,12 @@ export async function execute(config: DnsConfig): Promise<ProbeResult> {
 
   const start = Date.now();
   try {
-    let deadline: ReturnType<typeof setTimeout> | undefined;
-    const records = await Promise.race([
-      resolver.resolve(config.domain, recordType),
-      new Promise<never>((_, reject) => {
-        // No resolver.cancel(): the resolver is shared, and cancel() would
-        // fail every other check's lookup in flight on it. The abandoned
-        // query ends on its own c-ares timeout.
-        deadline = setTimeout(() => {
-          reject(Object.assign(new Error("dns timeout"), { code: "ETIMEOUT" }));
-        }, timeoutMs + 250);
-      }),
-    ]).finally(() => clearTimeout(deadline));
+    // No resolver.cancel() at the limit: the resolver is shared, and cancel()
+    // would fail every other check's lookup in flight on it. The abandoned
+    // query ends on its own c-ares timeout.
+    const records = await withLimit(timeoutMs + 250, () => resolver.resolve(config.domain, recordType), {
+      error: Object.assign(new Error("dns timeout"), { code: "ETIMEOUT" }),
+    });
     const elapsed = Date.now() - start;
     if (config.expected_value) {
       const flat = flattenRecords(records);

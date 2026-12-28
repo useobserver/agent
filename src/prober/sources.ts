@@ -34,6 +34,7 @@ import { bodyContains } from "../sources/http.ts";
 import icmpSource from "../sources/icmp.ts";
 import { classifyNetError } from "../sources/net-errors.ts";
 import { isDenied, vetHost, type ResolveFn, type Vetted } from "./guard.ts";
+import { startLimit } from "../retry.ts";
 
 const MS_PER_DAY = 86_400_000;
 
@@ -164,8 +165,7 @@ export async function proberHttp(config: HttpConfig, deps: ProberDeps): Promise<
   }
   const origin0 = url.origin;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const limit = startLimit(timeoutMs);
   const start = Date.now();
   try {
     let res: Response | null = null;
@@ -176,7 +176,7 @@ export async function proberHttp(config: HttpConfig, deps: ProberDeps): Promise<
       }
       if (url.username || url.password) return noData("url_credentials_not_allowed", { hop });
       const vetted = await vetHost(url.hostname.replace(/^\[|\]$/g, ""), deps.resolve);
-      if (controller.signal.aborted) return noData("ETIMEDOUT");
+      if (limit.signal.aborted) return noData("ETIMEDOUT");
       if (!vetted.ok) return noData(vetted.reason, { hop });
 
       const port = url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
@@ -194,7 +194,7 @@ export async function proberHttp(config: HttpConfig, deps: ProberDeps): Promise<
       res = await fetch(pinned.toString(), {
         method,
         headers: { ...headers, "user-agent": deps.userAgent, host: url.host },
-        signal: controller.signal,
+        signal: limit.signal,
         redirect: "manual",
         // A fresh connection per check: no TLS session or socket shared
         // between tenants' checks of the same IP, the same handshake cost
@@ -274,7 +274,7 @@ export async function proberHttp(config: HttpConfig, deps: ProberDeps): Promise<
     }
     return { value: elapsed, timestamp: now(), metadata: { status: res.status } };
   } catch (err) {
-    if (controller.signal.aborted) return noData("ETIMEDOUT");
+    if (limit.signal.aborted) return noData("ETIMEDOUT");
     // Normalised codes only; an error message can echo the URL. The
     // request went to a vetted IP literal, so Bun's ambiguous
     // ConnectionRefused needs no DNS disambiguation here.
@@ -282,7 +282,7 @@ export async function proberHttp(config: HttpConfig, deps: ProberDeps): Promise<
     if (c.reason === "http_error") logUnclassified(err, c.raw);
     return noData(c.reason);
   } finally {
-    clearTimeout(timer);
+    limit.done();
   }
 }
 

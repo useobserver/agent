@@ -25,7 +25,7 @@ import {
   type AgentJobsClaimResponse,
 } from "@observer/protocol";
 
-import { withDeadline } from "../deadline.ts";
+import { RETRY, waitBefore, withLimit } from "../retry.ts";
 
 export type JobHandler = (job: AgentJob) => Promise<AgentJobResultBody>;
 
@@ -35,7 +35,6 @@ export const MAX_POLL_MS = 60_000;
 // After a batch with work, poll again soon: the operator is likely clicking
 // "Test" repeatedly in the console.
 export const BUSY_POLL_MS = 1_000;
-export const MAX_ERROR_BACKOFF_MS = 60_000;
 export const UNSUPPORTED_RECHECK_MS = 5 * 60_000;
 export const MAX_JOBS_PER_POLL = 5;
 // The next poll waits for every job of this one, so a job that never settles
@@ -113,7 +112,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
     }
     let body: AgentJobResultBody;
     try {
-      body = await withDeadline(handler(job), deps.jobDeadlineMs ?? JOB_DEADLINE_MS, "job");
+      body = await withLimit(deps.jobDeadlineMs ?? JOB_DEADLINE_MS, () => handler(job), { what: "The job" });
     } catch (e) {
       const code = sanitizeReasonCode((e as { code?: unknown })?.code, "agent_error");
       body = { ok: false, error: code };
@@ -139,7 +138,7 @@ export function createJobRunner(deps: JobRunnerDeps): JobRunner {
       if (deps.verbose) {
         deps.log("WARN", `job poll failed: ${e instanceof Error ? e.message : String(e)}`);
       }
-      return Math.min(MAX_ERROR_BACKOFF_MS, DEFAULT_POLL_MS * 2 ** Math.min(errorStreak, 4));
+      return waitBefore(RETRY.jobs, errorStreak);
     }
     setSupported(true);
     errorStreak = 0;

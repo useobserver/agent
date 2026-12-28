@@ -39,6 +39,10 @@ export interface HeartbeatPayload {
   queue_oldest_age_seconds: number;
   queue_capacity: number;
   agent_started_at: string;
+  // This host's time as the heartbeat is sent (after 1.9.1). The cloud
+  // compares it with its own: readings are dated by the agent's clock, so the
+  // console says when that is wrong. Optional; older agents omit it.
+  sent_at?: string;
   source_types_active: string[];
   // OTLP receiver stats snapshot. Optional because not every
   // agent runs the receiver (OBSERVER_OTLP_DISABLE=true) and older

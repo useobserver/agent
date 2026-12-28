@@ -81,8 +81,10 @@ docker run -v observer-agent-buffer:/data --env-file .env ghcr.io/useobserver/ag
 - **Keep the `/data` volume.** The image sets
   `BUFFER_PATH=/data/observer-agent-buffer.db`, so readings queued during a
   cloud outage (and the heartbeat relay queue next to it) survive the
-  container being recreated, for example on upgrade. Without a volume on
-  `/data` the queue is lost with the container.
+  container being recreated, for example on upgrade. The same file holds the
+  last list of checks: an agent that restarts while Observer cannot be
+  reached goes on with them. Without a volume on `/data` both are lost with
+  the container.
 - **Tags.** `:1` is the latest 1.x release. Pin an exact version such as
   `:1.9.1` if you want upgrades to be explicit. `latest` moves only on
   release tags. Each release on the Releases page also ships standalone
@@ -327,7 +329,7 @@ Every setting is an environment variable. Only `AGENT_KEY` is required.
 
 | Variable              | Default                      | Purpose |
 | --------------------- | ---------------------------- | ------- |
-| `BUFFER_PATH`         | `./observer-agent-buffer.db` | Local SQLite queue file. The container image sets `/data/observer-agent-buffer.db`; mount a volume on `/data` |
+| `BUFFER_PATH`         | `./observer-agent-buffer.db` | Local SQLite file for unsent results and the last list of checks. The container image sets `/data/observer-agent-buffer.db`; mount a volume on `/data` |
 | `BUFFER_MAX_ROWS`     | `200000`                     | Max queued samples before the oldest are dropped (about 60 MB; about 33 h for 50 metrics at 30 s) |
 | `VERBOSE`             | `false`                      | DEBUG-level local logs |
 | `BROADCAST_LOGS`      | `false`                      | Forward agent logs to the cloud for the operator dashboard |

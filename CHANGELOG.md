@@ -5,6 +5,10 @@ The image tags `1`, `1.x` and `latest` track the newest 1.x release.
 
 ## Unreleased
 
+- The agent says in its log when its host's clock is more than 90 seconds off, and Observer shows it on the agent's page. Before, a host whose clock was wrong had its readings refused or shown as delayed, and nothing said why.
+- An agent that restarts while Observer cannot be reached goes on with the checks from its last run and keeps the results until the connection is back. Before, it measured nothing until then. The list is kept in the file that holds unsent results, so keep that file on a volume (`BUFFER_PATH`).
+- An agent that starts without a connection asks for its checks every 30 seconds until it has them. Before, the wait grew to five minutes, so it could stay idle for minutes after the connection was back.
+
 ## 1.9.1 (2026-12-26)
 
 - Checks that share an interval no longer all run at the same moment. After its first run, each check and each regular push gets its own place in the interval and keeps it, so your services and the push queue see a steady flow instead of a spike every round. No check runs less often than before.

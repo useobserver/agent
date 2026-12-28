@@ -12,6 +12,7 @@
 
 import crypto from "node:crypto";
 import postgres from "postgres";
+import { within } from "../../retry.ts";
 
 export interface PgQueryResult {
   ok: true;
@@ -148,7 +149,6 @@ export async function runQuery(
   if (!Number.isFinite(statementTimeoutMs) || statementTimeoutMs <= 0) {
     return { ok: false, reason: "db_invalid_timeout", detail: String(statementTimeoutMs) };
   }
-  let raceTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     // Client acquisition stays INSIDE the try: a malformed DSN makes the
     // driver throw synchronously, and that error message can embed the
@@ -189,16 +189,8 @@ export async function runQuery(
       return [];
     }) as unknown as Promise<Array<Record<string, unknown>>>;
     const timedOut = Symbol("timeout");
-    const raced = await Promise.race([
-      queryPromise,
-      new Promise<typeof timedOut>((resolve) => {
-        raceTimer = setTimeout(() => resolve(timedOut), statementTimeoutMs + RACE_SLACK_MS);
-      }),
-    ]);
+    const raced = await within(statementTimeoutMs + RACE_SLACK_MS, queryPromise, timedOut);
     if (raced === timedOut) {
-      Promise.resolve(queryPromise).catch(() => {
-        /* abandoned after client-side deadline */
-      });
       // The abandoned query keeps its connection, and two of those would use up
       // the pool. The next run starts on a fresh client.
       dropClient(dsn, statementTimeoutMs);
@@ -224,7 +216,6 @@ export async function runQuery(
   } catch (err) {
     return classifyPgError(err);
   } finally {
-    clearTimeout(raceTimer);
   }
 }
 

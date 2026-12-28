@@ -10,10 +10,11 @@
 // through the cloud's rate limits. The cloud accepts good rows per-row and
 // reports rejects by index, so one bad row no longer costs its batch.
 
+import { failureOf, refusedForGood, RETRY, waitBefore } from "./retry.ts";
 import type { BufferAccess, DrainController, DrainTickResult, BufferRow } from "./types.ts";
 
-export const DEFAULT_BACKOFF_MIN_MS = 1_000;
-export const DEFAULT_BACKOFF_MAX_MS = 5 * 60 * 1_000;
+/** The pause between two rounds while all goes well. */
+export const DRAIN_PAUSE_MS = 1_000;
 export const DEFAULT_BATCH_SIZE = 100;
 
 export interface DrainOptions {
@@ -27,18 +28,10 @@ export interface DrainOptions {
   batchSize?: number;
 }
 
-interface ClassifiedError {
-  kind: "client_error" | "transient";
-  status?: number;
-}
-
-// 4xx that mean "this payload will never succeed" — safe to ack-and-drop.
-// Everything else (401/403 token-rotation races, 404 from a proxy or ingress
-// that has no route to the cloud for a moment (the receiver itself never
-// answers 404), 408 timeout, 425 too-early,
-// 429 backpressure, all 5xx, network) is transient and MUST be retried, or the
-// SQLite WAL — which exists precisely to survive cloud unavailability — gets
-// silently emptied on a recoverable error.
+// What the cloud refuses for good (refusedForGood) is acked and dropped.
+// Everything else MUST be retried, or the SQLite WAL, which exists precisely
+// to survive cloud unavailability, gets silently emptied on a recoverable
+// error.
 //
 // With the per-row batch contract a 400 means EVERY row in the batch was
 // rejected (the cloud accepts partial batches with 200 + rejected[]), so
@@ -48,7 +41,6 @@ interface ClassifiedError {
 // owns this key, and the cloud will keep rejecting this process until it
 // restarts. Retrying would queue-spin forever, so drop — with a dedicated,
 // throttled warning instead of the per-batch drop log.
-const DROP_STATUSES = new Set([400, 409, 413, 422]);
 
 const FENCE_WARN_INTERVAL_MS = 5 * 60 * 1_000;
 
@@ -63,29 +55,20 @@ const FENCE_WARN_INTERVAL_MS = 5 * 60 * 1_000;
 // one row per ~hour.
 export const POISON_PILL_MAX_TRANSIENT_FAILURES = 20;
 
-function classify(error: unknown): ClassifiedError {
-  const e = error as { response?: { status?: number }; status?: number } | null | undefined;
-  const status = e?.response?.status ?? e?.status;
-  if (typeof status === "number" && status >= 400 && status < 500) {
-    if (DROP_STATUSES.has(status)) return { kind: "client_error", status };
-    return { kind: "transient", status };
-  }
-  return { kind: "transient", status };
-}
-
 export function createDrainController(options: DrainOptions): DrainController {
   const {
     buffer,
     post,
     log = () => {},
-    backoffMinMs = DEFAULT_BACKOFF_MIN_MS,
-    backoffMaxMs = DEFAULT_BACKOFF_MAX_MS,
+    backoffMinMs = DRAIN_PAUSE_MS,
+    backoffMaxMs = RETRY.results.maxWaitMs,
     batchSize = DEFAULT_BATCH_SIZE,
   } = options;
   if (!buffer) throw new Error("createDrainController: buffer is required");
   if (typeof post !== "function") throw new Error("createDrainController: post is required");
 
-  let backoffMs = backoffMinMs;
+  // Rounds in a row that the cloud did not take.
+  let failedRounds = 0;
   let lastFenceWarnAtMs = 0;
   // head-row id → consecutive transient-failure count. Only head-of-line
   // rows ever accumulate (the drain pauses on the first transient failure),
@@ -94,7 +77,7 @@ export function createDrainController(options: DrainOptions): DrainController {
 
   async function drainOnce(): Promise<DrainTickResult> {
     if (buffer.size() === 0) {
-      backoffMs = backoffMinMs;
+      failedRounds = 0;
       return { acked: 0, dropped: 0, paused: false };
     }
     let acked = 0;
@@ -137,9 +120,9 @@ export function createDrainController(options: DrainOptions): DrainController {
           log("WARN", `Cloud rejected ${rejects.length}/${parsed.length} rows in batch (${sample}).`);
         }
       } catch (error) {
-        const c = classify(error);
-        if (c.kind === "client_error") {
-          if (c.status === 409) {
+        const { status } = failureOf((error as { response?: unknown } | null)?.response ?? error);
+        if (refusedForGood(status)) {
+          if (status === 409) {
             const nowMs = Date.now();
             if (nowMs - lastFenceWarnAtMs >= FENCE_WARN_INTERVAL_MS) {
               lastFenceWarnAtMs = nowMs;
@@ -149,7 +132,7 @@ export function createDrainController(options: DrainOptions): DrainController {
               );
             }
           } else {
-            log("WARN", `Cloud rejected batch (HTTP ${c.status}); dropping ${parsed.length} rows.`);
+            log("WARN", `Cloud rejected batch (HTTP ${status}); dropping ${parsed.length} rows.`);
           }
           for (const p of parsed) {
             buffer.ack(p.row.id);
@@ -173,28 +156,28 @@ export function createDrainController(options: DrainOptions): DrainController {
           log(
             "ERROR",
             `Buffer row id=${headId} (metric_id=${metricId}) failed ${failures} consecutive transient attempts ` +
-              `(last: HTTP ${c.status ?? "network error"}); dropping it to unblock the queue.`,
+              `(last: HTTP ${status ?? "network error"}); dropping it to unblock the queue.`,
           );
           buffer.ack(headId);
           dropped += 1;
           continue;
         }
         transientFailures.set(headId, failures);
-        backoffMs = Math.min(backoffMs * 2, backoffMaxMs);
+        failedRounds += 1;
         return { acked, dropped, paused: true };
       }
     }
-    backoffMs = backoffMinMs;
+    failedRounds = 0;
     return { acked, dropped, paused: false };
   }
 
   return {
     drainOnce,
     currentBackoffMs() {
-      return backoffMs;
+      return failedRounds === 0 ? backoffMinMs : waitBefore({ waitMs: backoffMinMs * 2, maxWaitMs: backoffMaxMs }, failedRounds);
     },
     resetBackoff() {
-      backoffMs = backoffMinMs;
+      failedRounds = 0;
     },
   };
 }

@@ -2,8 +2,8 @@
 //
 // One client per (DSN, statement_timeout_ms) cached SHA-256-keyed and
 // LRU-bounded at 32 entries (matching the postgres / mysql cache
-// dimensions). Per-call timeout enforced via Promise.race against a
-// setTimeout — ioredis doesn't expose a per-command timeout knob.
+// dimensions). Per-call timeout enforced with withLimit:
+// ioredis doesn't expose a per-command timeout knob.
 //
 // Connection strings (redis:// / rediss://) never persist in
 // source_config, log, or surface in ProbeResult metadata.
@@ -11,6 +11,7 @@
 import crypto from "node:crypto";
 import { Redis } from "ioredis";
 import { checkRedisCommand } from "@observer/probe-config";
+import { withLimit } from "../../retry.ts";
 
 export interface RedisQueryResult {
   ok: true;
@@ -101,11 +102,12 @@ function dropClient(dsn: string, statementTimeoutMs: number): void {
 async function ensureReady(client: Redis, timeoutMs: number): Promise<void> {
   if (client.status === "ready") return;
   if (client.status === "wait") {
-    await withTimeout(client.connect(), timeoutMs);
+    await connectWithin(timeoutMs, client.connect());
     return;
   }
   if (client.status === "connecting" || client.status === "connect" || client.status === "reconnecting") {
-    await withTimeout(
+    await connectWithin(
+      timeoutMs,
       new Promise<void>((resolve, reject) => {
         const done = (err?: Error) => {
           client.off("ready", onReady);
@@ -118,18 +120,12 @@ async function ensureReady(client: Redis, timeoutMs: number): Promise<void> {
         client.once("ready", onReady);
         client.once("close", onClose);
       }),
-      timeoutMs,
     );
   }
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout>;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(Object.assign(new Error("connect timeout"), { code: "ETIMEDOUT" })), ms);
-  });
-  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
-}
+const connectWithin = <T>(ms: number, connecting: Promise<T>): Promise<T> =>
+  withLimit(ms, () => connecting, { error: Object.assign(new Error("connect timeout"), { code: "ETIMEDOUT" }) });
 
 function coerceNumeric(raw: unknown): RedisQueryResult | RedisQueryFailure {
   if (raw === null || raw === undefined) {

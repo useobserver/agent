@@ -259,13 +259,26 @@ describe("fallback when the cloud sends no version", () => {
 });
 
 describe("resilience", () => {
-  it("never throws on fetch failure and backs off warm-up retries", async () => {
-    const h = harness({ count: 0, fail: true });
+  it("never throws on a failed first fetch, and tries again every 30s until one works", async () => {
+    const h = harness({ count: 1, version: "v1", fail: true });
     await h.refresher.start(); // must resolve, not reject
     expect(h.errors.length).toBe(1);
-    await h.clock.advance(WARMUP_WINDOW_MS);
+    // An outage longer than the warm-up: still no growing wait.
+    await h.clock.advance(3 * WARMUP_WINDOW_MS);
     const gaps = h.fetchTimes.slice(1).map((t, i) => t - h.fetchTimes[i]);
-    expect(gaps.slice(0, 4)).toEqual([30 * SEC, 60 * SEC, 120 * SEC, 240 * SEC]);
+    expect(new Set(gaps)).toEqual(new Set([30 * SEC]));
+    h.next.fail = false;
+    await h.clock.advance(30 * SEC);
+    expect(h.refresher.state().appliedVersion).toBe("v1");
+  });
+
+  it("backs off once it has a list", async () => {
+    const h = harness({ count: 0 });
+    await h.refresher.start();
+    h.next = { count: 0, version: null, fail: true };
+    await h.clock.advance(WARMUP_INTERVAL_MS + WARMUP_WINDOW_MS);
+    const gaps = h.fetchTimes.slice(1).map((t, i) => t - h.fetchTimes[i]);
+    expect(gaps.slice(0, 5)).toEqual([30 * SEC, 30 * SEC, 60 * SEC, 120 * SEC, 240 * SEC]);
     expect(Math.max(...gaps)).toBeLessThanOrEqual(MAX_BACKOFF_MS);
   });
 

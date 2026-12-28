@@ -7,6 +7,7 @@ import { validateWithSchema } from "./_validate.ts";
 import { buildPrometheusHeaders, prometheusQueryUrl } from "./prometheus-auth.ts";
 import { classifyFetchError } from "./net-errors.ts";
 import { parsePromInstantResult } from "./_prom-result.ts";
+import { startLimit } from "../retry.ts";
 
 function classifyHttpStatus(status: number): string {
   if (status === 401 || status === 403) return "Unauthorized";
@@ -89,14 +90,13 @@ export async function execute(config: PrometheusConfig, env: AgentEnv = {}): Pro
     withCredentials = Object.keys(headers).length > 0;
   }
 
-  const controller = new AbortController();
   const timeoutMs = env.prometheusTimeoutMs ?? 10_000;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const limit = startLimit(timeoutMs);
 
   try {
     let res = await fetch(queryUrl, {
       headers,
-      signal: controller.signal,
+      signal: limit.signal,
       // With credentials attached, redirects are followed by hand below so
       // they never leave the operator's origin; without, fetch follows them.
       ...(withCredentials ? { redirect: "manual" as const } : {}),
@@ -120,7 +120,7 @@ export async function execute(config: PrometheusConfig, env: AgentEnv = {}): Pro
         } catch {
           /* ignore */
         }
-        res = await fetch(next, { headers, signal: controller.signal, redirect: "manual" });
+        res = await fetch(next, { headers, signal: limit.signal, redirect: "manual" });
         current = next;
       }
     }
@@ -152,7 +152,7 @@ export async function execute(config: PrometheusConfig, env: AgentEnv = {}): Pro
   } finally {
     // In finally — not right after fetch resolves — so the abort signal
     // also covers the body read (res.json can hang on a stalled stream).
-    clearTimeout(timer);
+    limit.done();
   }
 }
 

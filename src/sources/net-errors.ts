@@ -23,6 +23,7 @@
 
 import dns from "node:dns";
 import net from "node:net";
+import { withLimit } from "../retry.ts";
 
 /** Every reason this module can produce (besides the caller's fallback). */
 export const NET_REASON_CODES = [
@@ -170,21 +171,13 @@ export async function classifyFetchError(
     return c;
   }
   if (!hostname || net.isIP(hostname) !== 0) return c;
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    await Promise.race([
-      lookup(hostname),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(Object.assign(new Error("lookup timeout"), { code: "EAI_AGAIN" })), LOOKUP_TIMEOUT_MS);
-      }),
-    ]);
+    await withLimit(LOOKUP_TIMEOUT_MS, () => lookup(hostname), { error: Object.assign(new Error("lookup timeout"), { code: "EAI_AGAIN" }) });
     return c; // name resolves, so the connection itself failed
   } catch (lookupErr) {
     const dnsReason = normaliseNetCode(rawCode(lookupErr), "ENOTFOUND");
     const isDns = dnsReason === "ENOTFOUND" || dnsReason === "EAI_AGAIN" || dnsReason === "ENODATA" || dnsReason === "ESERVFAIL" || dnsReason === "EREFUSED";
     return { ...c, reason: isDns ? dnsReason : "ENOTFOUND" };
-  } finally {
-    if (timer) clearTimeout(timer);
   }
 }
 

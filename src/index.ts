@@ -14,8 +14,11 @@ import sources from "./sources/index.ts";
 import { buildPrometheusHeaders, describePrometheusAuth } from "./sources/prometheus-auth.ts";
 import { describeCustomProbes } from "./sources/custom/registry.ts";
 import { getBuildInfo } from "./build-info.ts";
+import { createClockWatch } from "./clock-check.ts";
 import { evaluate } from "./evaluator.ts";
 import { createDefinitionsRefresher } from "./definitions-refresh.ts";
+import { createLastDefinitions } from "./last-definitions.ts";
+import { RETRY, waitBefore, within, withLimit } from "./retry.ts";
 import { scheduleEvery, type ScheduleOptions, type SchedulerHandle } from "./schedule.ts";
 import { DEFINITIONS_VERSION_HEADER, HEARTBEAT_RELAY_CLOUD_PATH, type HeartbeatRelayBatch } from "@observer/protocol";
 import {
@@ -307,23 +310,27 @@ async function cloudFetch(path: string, init: RequestInit = {}): Promise<Respons
     "Agent-Started-At": AGENT_STARTED_AT,
     ...((init.headers as Record<string, string>) ?? {}),
   };
-  const res = await fetch(url, {
-    ...init,
-    headers,
-    // Do NOT follow redirects — the cloud doesn't legitimately redirect agents,
-    // and `redirect:"follow"` would re-send the Agent-Key to a (cross-origin)
-    // redirect target. Abort on any 3xx instead.
-    redirect: "manual",
-    // Hard deadline on every cloud call. Without it a silently-dropped
-    // connection (NAT/LB packet blackhole) pends indefinitely: the drain
-    // loop's setTimeout chain never reschedules (queue grows to cap →
-    // drop-oldest data loss), and the heartbeat/poller intervals pile up
-    // unbounded in-flight requests. Callers may override with their own
-    // signal.
-    signal: init.signal ?? AbortSignal.timeout(30_000),
-    // Bun-specific knob.
-    tls: { rejectUnauthorized: !skipSslVerification },
-  } as RequestInit & { tls?: { rejectUnauthorized: boolean } });
+  // A limit on every cloud call, reading the body included. Without it a
+  // silently-dropped connection (NAT/LB packet blackhole) pends indefinitely:
+  // the drain loop's setTimeout chain never reschedules (queue grows to cap →
+  // drop-oldest data loss), and the heartbeat/poller intervals pile up
+  // unbounded in-flight requests. Callers may end it earlier with a signal.
+  const res = await withLimit(
+    RETRY.results.limitMs,
+    (signal) =>
+      fetch(url, {
+        ...init,
+        headers,
+        // Do NOT follow redirects — the cloud doesn't legitimately redirect agents,
+        // and `redirect:"follow"` would re-send the Agent-Key to a (cross-origin)
+        // redirect target. Abort on any 3xx instead.
+        redirect: "manual",
+        signal,
+        // Bun-specific knob.
+        tls: { rejectUnauthorized: !skipSslVerification },
+      } as RequestInit & { tls?: { rejectUnauthorized: boolean } }),
+    { what: "The call to Observer", signal: init.signal, untilRead: true },
+  );
   if (res.status >= 300 && res.status < 400) {
     console.warn(`[WARN] cloud responded ${res.status} redirect for ${path} — not followed (Agent-Key not re-sent).`);
     // Discard the unread body so the connection can be reused promptly.
@@ -410,22 +417,22 @@ const drainController = createDrainController({
 });
 
 const runDrainLoop = (controller: DrainController, label: string): void => {
-  // Penalty backoff for ticks that THROW (corrupt buffer, closed DB) —
-  // drainOnce's own backoff only grows on the transient-post path, so a
-  // persistently-throwing tick would otherwise hot-loop at 1s, spamming
-  // an error (and, with BROADCAST_LOGS, a cloud POST) every second.
-  let tickPenaltyMs = 0;
+  // Ticks in a row that THREW (corrupt buffer, closed DB). drainOnce's own
+  // backoff only grows on the transient-post path, so a persistently-throwing
+  // tick would otherwise hot-loop at 1s, spamming an error (and, with
+  // BROADCAST_LOGS, a cloud POST) every second.
+  let thrown = 0;
   const tick = async (): Promise<void> => {
     try {
       await controller.drainOnce();
-      tickPenaltyMs = 0;
+      thrown = 0;
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       handleError(`${label} drain error: ` + msg, error);
-      tickPenaltyMs = Math.min(tickPenaltyMs === 0 ? 1_000 : tickPenaltyMs * 2, 300_000);
+      thrown += 1;
     }
     const jitter = Math.random() * 500;
-    setTimeout(tick, controller.currentBackoffMs() + tickPenaltyMs + jitter);
+    setTimeout(tick, controller.currentBackoffMs() + (thrown ? waitBefore(RETRY.results, thrown) : 0) + jitter);
   };
   tick();
 };
@@ -433,6 +440,8 @@ const runDrainLoop = (controller: DrainController, label: string): void => {
 const startDrainLoop = (): void => runDrainLoop(drainController, "Buffer");
 
 // ───────────────────────── Heartbeat ─────────────────────────────────
+
+const watchClock = createClockWatch((level, message) => void log(level, message));
 
 const sendHeartbeat = async (): Promise<void> => {
   try {
@@ -463,6 +472,7 @@ const sendHeartbeat = async (): Promise<void> => {
       queue_oldest_age_seconds: buffer.oldestAgeSeconds(),
       queue_capacity: buffer.MAX_ROWS,
       agent_started_at: AGENT_STARTED_AT,
+      sent_at: new Date().toISOString(),
       source_types_active: [...activeSourceTypes],
       ...(otlpStats ? { otlp_stats: otlpStats } : {}),
       custom_probes: customProbes,
@@ -470,6 +480,7 @@ const sendHeartbeat = async (): Promise<void> => {
       hostname: os.hostname(),
     };
     const res = await cloudFetch("/api/agent/heartbeat", { method: "POST", body: JSON.stringify(payload) });
+    watchClock(res.headers.get("date"));
     lastHeartbeatAt = new Date().toISOString();
     lastHeartbeatOk = true;
     lastHeartbeatError = null;
@@ -929,15 +940,30 @@ const applyDefinitions = async (metricDefinitions: MetricDefinition[]): Promise<
 // start, and the 5-minute backstop (see definitions-refresh.ts). A fetch
 // failure never exits: the cloud may be transiently unreachable, heartbeat
 // and dashboard stay up, and the operator sees the error on the dashboard.
+const lastDefinitions = createLastDefinitions({ buffer, cloudUrl: CLOUD_SERVER_URL, agentKey: AGENT_KEY });
+let haveDefinitions = false;
+
 const definitionsRefresher = createDefinitionsRefresher({
   fetchAndApply: async () => {
     const { definitions, version } = await fetchMetricDefinitions();
     await applyDefinitions(definitions);
+    haveDefinitions = true;
+    try {
+      lastDefinitions.save(definitions);
+    } catch (error) {
+      log("WARN", `The list of checks could not be kept for the next start: ${error instanceof Error ? error.message : String(error)}`);
+    }
     return { count: definitions.length, version };
   },
   onError: (error) => {
     const msg = error instanceof Error ? error.message : String(error);
     handleError("Error fetching metric definitions: " + msg, error);
+    if (haveDefinitions) return;
+    const kept = lastDefinitions.after(error);
+    if (!kept) return;
+    haveDefinitions = true;
+    log("WARN", `Starting with the last run's list of checks (${kept.length}) until Observer sends the current one.`);
+    applyDefinitions(kept).catch((e: unknown) => handleError("Could not start the kept checks: " + (e instanceof Error ? e.message : String(e)), e));
   },
   log: (level, message) => {
     log(level, message);
@@ -1063,10 +1089,7 @@ async function shutdown(signal: string): Promise<void> {
   try {
     // Bounded: a hung dispose (wedged OTLP listener close) must not
     // block exit until the orchestrator SIGKILLs.
-    await Promise.race([
-      sources.disposeAllPushInstances(),
-      new Promise((resolve) => setTimeout(resolve, 5_000)),
-    ]);
+    await within(5_000, sources.disposeAllPushInstances(), undefined);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     log("WARN", `dispose push instances on shutdown failed: ${msg}`);

@@ -9,6 +9,7 @@ import type { AgentEnv, ProbeResult, ProbeSource } from "../../types.ts";
 import { CustomConfigSchema, type CustomConfig } from "@observer/probe-config";
 import { validateWithSchema } from "../_validate.ts";
 import { getCustomProbe, type CustomProbeContext, type CustomProbeResult } from "./registry.ts";
+import { within } from "../../retry.ts";
 // Import the customer barrel so registerCustomProbe() calls run at
 // module load (and therefore at agent boot, before the first probe).
 import "./probes/index.ts";
@@ -56,74 +57,58 @@ export async function execute(config: CustomConfig, env: AgentEnv = {}): Promise
   }
 
   const timeoutMs = config.timeout_ms ?? DEFAULT_TIMEOUT_MS;
-  const controller = new AbortController();
   const logs: string[] = [];
-  const ctx: CustomProbeContext = {
+  const ctx: Omit<CustomProbeContext, "signal"> = {
     config: probeConfig,
     env,
     log: (msg, meta) => {
       if (logs.length < 1000) logs.push(meta ? `${msg} ${safeJson(meta)}` : String(msg));
     },
-    signal: controller.signal,
   };
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  // Wrap run() so its rejection is always captured — even if it settles
-  // AFTER the timeout wins the race — so there's never an unhandled
-  // rejection.
-  const runPromise: Promise<RunOutcome> = Promise.resolve()
-    .then(() => probe.run(ctx))
-    .then((value) => ({ kind: "value" as const, value }))
-    .catch((error) => ({ kind: "error" as const, error }));
-  const timeoutPromise: Promise<RunOutcome> = new Promise((resolve) => {
-    timer = setTimeout(() => {
-      controller.abort();
-      resolve({ kind: "timeout" as const });
-    }, timeoutMs);
-  });
-
-  try {
-    // Timeout wins ties: if the deadline fires first we report a
-    // timeout and ignore whatever runPromise settles to afterwards
-    // (it's already wrapped by the .catch above, so a late rejection
-    // can never become an unhandled rejection).
-    const outcome = await Promise.race([runPromise, timeoutPromise]);
-    const logMeta = logs.length ? { logs: logs.slice(-MAX_LOG_LINES) } : {};
-
-    if (outcome.kind === "timeout") {
-      return {
-        value: null,
-        timestamp: ts(),
-        status_hint: "no_data",
-        reason: "custom_probe_timeout",
-        metadata: { probe_name: probeName, timeout_ms: timeoutMs, ...logMeta },
-      };
+  // The limit wins: whatever run() does after it, a late failure included, is
+  // ignored. Its signal tells the probe to stop.
+  const run = async (signal: AbortSignal): Promise<RunOutcome> => {
+    try {
+      return { kind: "value", value: await probe.run({ ...ctx, signal }) };
+    } catch (error) {
+      return { kind: "error", error };
     }
-    if (outcome.kind === "error") {
-      // A probe can throw a non-Error (string, plain object, …). Pull a
-      // message + stack when it's an Error; otherwise serialise the
-      // value so metadata.error isn't a useless "[object Object]".
-      const raw = outcome.error;
-      const isError = raw instanceof Error;
-      const message = isError ? raw.message : typeof raw === "string" ? raw : safeJson(raw);
-      const stack = isError && raw.stack ? trimStack(raw.stack) : undefined;
-      return {
-        value: null,
-        timestamp: ts(),
-        status_hint: "no_data",
-        reason: "custom_probe_error",
-        metadata: {
-          probe_name: probeName,
-          error: message,
-          ...(stack ? { stack } : {}),
-          ...logMeta,
-        },
-      };
-    }
-    return coerce(probeName, outcome.value, ts, logMeta);
-  } finally {
-    if (timer) clearTimeout(timer);
+  };
+  const outcome = await within<RunOutcome, RunOutcome>(timeoutMs, run, { kind: "timeout" });
+  const logMeta = logs.length ? { logs: logs.slice(-MAX_LOG_LINES) } : {};
+
+  if (outcome.kind === "timeout") {
+    return {
+      value: null,
+      timestamp: ts(),
+      status_hint: "no_data",
+      reason: "custom_probe_timeout",
+      metadata: { probe_name: probeName, timeout_ms: timeoutMs, ...logMeta },
+    };
   }
+  if (outcome.kind === "error") {
+    // A probe can throw a non-Error (string, plain object, …). Pull a
+    // message + stack when it's an Error; otherwise serialise the
+    // value so metadata.error isn't a useless "[object Object]".
+    const raw = outcome.error;
+    const isError = raw instanceof Error;
+    const message = isError ? raw.message : typeof raw === "string" ? raw : safeJson(raw);
+    const stack = isError && raw.stack ? trimStack(raw.stack) : undefined;
+    return {
+      value: null,
+      timestamp: ts(),
+      status_hint: "no_data",
+      reason: "custom_probe_error",
+      metadata: {
+        probe_name: probeName,
+        error: message,
+        ...(stack ? { stack } : {}),
+        ...logMeta,
+      },
+    };
+  }
+  return coerce(probeName, outcome.value, ts, logMeta);
 }
 
 // Map the probe's return into a ProbeResult. Accepts a bare number or

@@ -26,7 +26,7 @@ import {
   type ProberResultItem,
   type ProberResultsResponse,
 } from "@observer/protocol";
-import { DeadlineError, withDeadline } from "../deadline.ts";
+import { RETRY, refusedForGood, TimeLimitError, waitBefore, within, withLimit } from "../retry.ts";
 import icmpSource from "../sources/icmp.ts";
 import { createResolver, parseDenyCidrs, parseDnsServers, setProberDenyList } from "./guard.ts";
 import { runProberCheck } from "./runner.ts";
@@ -238,7 +238,7 @@ export function createProber(
   let refused = false;
   let inflight = 0;
   let initialLoad = true;
-  let flushBackoffMs = 0;
+  let failedFlushes = 0;
   let nextFlushAt = 0;
   let droppedTotal = 0;
   let stuckTotal = 0;
@@ -367,7 +367,7 @@ export function createProber(
     if (refreshing) return;
     refreshing = true;
     try {
-      await withDeadline(refreshInner(), cloudDeadlineMs, "checks fetch");
+      await withLimit(cloudDeadlineMs, refreshInner);
     } catch {
       log("WARN", "checks fetch did not finish in time; keeping the current set");
     } finally {
@@ -375,16 +375,19 @@ export function createProber(
     }
   }
 
+  // Never follows a redirect with the prober key (fetch keeps custom headers
+  // across origins and allows an https to http downgrade).
+  const askCloud = (path: string, init: RequestInit & { headers: Record<string, string> }): Promise<Response> =>
+    withLimit(
+      RETRY.proberResults.limitMs,
+      (signal) => doFetch(`${cfg.cloudUrl}${path}`, { ...init, headers: { ...baseHeaders(), ...init.headers }, signal, redirect: "error" }),
+      { untilRead: true },
+    );
+
   async function refreshInner(): Promise<void> {
     let res: Response;
     try {
-      res = await doFetch(`${cfg.cloudUrl}${PROBER_CHECKS_PATH}`, {
-        headers: { ...baseHeaders(), ...(version ? { "If-None-Match": version } : {}) },
-        signal: AbortSignal.timeout(20_000),
-        // Never follow a redirect with the prober key (fetch keeps custom
-        // headers across origins and allows an https to http downgrade).
-        redirect: "error",
-      });
+      res = await askCloud(PROBER_CHECKS_PATH, { headers: version ? { "If-None-Match": version } : {} });
     } catch {
       log("WARN", "checks fetch failed (network); keeping the current set");
       return;
@@ -490,7 +493,7 @@ export function createProber(
     let ok = false;
     try {
       // A round that never settles counts as failed.
-      ok = await withDeadline(selfCheck(), selfCheckDeadlineMs, "network self-check");
+      ok = await withLimit(selfCheckDeadlineMs, selfCheck);
     } catch {
       ok = false;
     }
@@ -529,7 +532,7 @@ export function createProber(
       s.nextRunAt = t + intervalMs;
       const check = s.check;
       const run = runProberCheck(check, deps);
-      const p = withDeadline(run, checkDeadlineMs, "check")
+      const p = withLimit(checkDeadlineMs, () => run)
         .then((item) => {
           // Dropped from the set or edited mid-run: the result answers a
           // question nobody asks any more.
@@ -557,7 +560,7 @@ export function createProber(
           // Abandoned at its hard deadline: a prober fault, not a target
           // outage, so no result is sent for this run. The slot is freed so
           // the check runs again on its next interval.
-          if (!(e instanceof DeadlineError)) return;
+          if (!(e instanceof TimeLimitError)) return;
           stuckTotal++;
           abandoned++;
           void run
@@ -585,7 +588,7 @@ export function createProber(
     if (flushing || queue.length === 0 || now() < nextFlushAt) return;
     flushing = true;
     try {
-      await withDeadline(flushInner(), cloudDeadlineMs, "result post");
+      await withLimit(cloudDeadlineMs, flushInner);
     } catch {
       backoff("did not finish in time");
     } finally {
@@ -609,12 +612,10 @@ export function createProber(
     const batch = entries.map((q) => q.item);
     let res: Response;
     try {
-      res = await doFetch(`${cfg.cloudUrl}${PROBER_RESULTS_PATH}`, {
+      res = await askCloud(PROBER_RESULTS_PATH, {
         method: "POST",
-        headers: { ...baseHeaders(), "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ results: batch }),
-        signal: AbortSignal.timeout(20_000),
-        redirect: "error",
       });
     } catch {
       backoff("network error");
@@ -622,7 +623,7 @@ export function createProber(
     }
     if (res.ok) {
       removeSent(sent);
-      flushBackoffMs = 0;
+      failedFlushes = 0;
       nextFlushAt = 0;
       try {
         const body = (await res.json()) as ProberResultsResponse;
@@ -636,20 +637,20 @@ export function createProber(
       return;
     }
     void res.body?.cancel().catch(() => {});
-    // 404: the results route never sends one, an ingress without a route does.
-    if ([401, 403, 404, 429].includes(res.status) || res.status >= 500) {
+    if (!refusedForGood(res.status)) {
       backoff(`HTTP ${res.status}`);
       return;
     }
-    // Any other 4xx is permanent for this batch (malformed / too large).
+    // Permanent for this batch (malformed / too large).
     removeSent(sent);
     log("WARN", `cloud refused a result batch with ${res.status}; dropped ${batch.length}`);
   }
 
   function backoff(why: string): void {
-    flushBackoffMs = Math.min(60_000, flushBackoffMs ? flushBackoffMs * 2 : 2_000);
-    nextFlushAt = now() + flushBackoffMs;
-    log("WARN", `result post failed (${why}); retrying in ${Math.round(flushBackoffMs / 1000)}s`);
+    failedFlushes += 1;
+    const waitMs = waitBefore(RETRY.proberResults, failedFlushes);
+    nextFlushAt = now() + waitMs;
+    log("WARN", `result post failed (${why}); retrying in ${Math.round(waitMs / 1000)}s`);
   }
 
   return {
@@ -671,10 +672,10 @@ export function createProber(
       for (const t of timers) clearInterval(t);
       timers.length = 0;
       // Bounded: a check that never settles must not cost the final flush.
-      await Promise.race([Promise.allSettled([...running]), new Promise((r) => setTimeout(r, STOP_WAIT_CHECKS_MS))]);
+      await within(STOP_WAIT_CHECKS_MS, Promise.allSettled([...running]), undefined);
       // Best effort: verify what was measured since the last round (bounded),
       // then one last flush of verified results so a restart loses little.
-      await withDeadline(selfCheckOnce(), STOP_SELF_CHECK_MS, "final self-check").catch(() => {});
+      await withLimit(STOP_SELF_CHECK_MS, selfCheckOnce).catch(() => {});
       nextFlushAt = 0;
       await flushOnce().catch(() => {});
     },

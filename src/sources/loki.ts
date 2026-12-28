@@ -18,6 +18,7 @@ import { LokiConfigSchema, type LokiConfig } from "@observer/probe-config";
 import { validateWithSchema } from "./_validate.ts";
 import { classifyNetError, UNREACHABLE_REASONS as UNREACHABLE } from "./net-errors.ts";
 import { readProbeRef } from "./_ref-policy.ts";
+import { startLimit } from "../retry.ts";
 
 export function validateConfig(config: unknown): null | string {
   return validateWithSchema(LokiConfigSchema, config);
@@ -99,12 +100,11 @@ export async function execute(config: LokiConfig, _env: AgentEnv = {}): Promise<
   const queryUrl = new URL(lokiQueryUrl(config.base_url));
   queryUrl.searchParams.set("query", config.query);
 
-  const controller = new AbortController();
   const timeoutMs = config.timeout_ms ?? 10_000;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const limit = startLimit(timeoutMs);
 
   try {
-    const res = await fetch(queryUrl, { headers: headerResult.headers, signal: controller.signal });
+    const res = await fetch(queryUrl, { headers: headerResult.headers, signal: limit.signal });
     if (!res.ok) {
       let detail = "";
       try {
@@ -188,7 +188,7 @@ export async function execute(config: LokiConfig, _env: AgentEnv = {}): Promise<
   } finally {
     // In finally — not right after fetch resolves — so the abort signal
     // also covers the body read (res.json/text can hang on a stalled stream).
-    clearTimeout(timer);
+    limit.done();
   }
 }
 

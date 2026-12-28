@@ -26,6 +26,8 @@ actual merge into the source of truth happens privately.
   `@observer/protocol` on npm.
 - `packages/probe-config/`: vendored Zod schemas + write validator.
   Same read-only constraint.
+- `packages/retry/`: how long a call may take, whether it is tried again,
+  and when. Same read-only constraint.
 - `packages/tsconfig/`: shared TypeScript presets.
 - `Dockerfile` + `docker-compose.yml`: container packaging.
 

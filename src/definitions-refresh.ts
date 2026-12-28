@@ -19,14 +19,20 @@
 // Resilience: fetch failures never throw out of here (onError reports
 // them); consecutive failures back off (30s, 60s, 120s, ... capped at
 // MAX_BACKOFF_MS) for signal-driven and warm-up retries alike, and any two
-// fetch attempts are at least MIN_GAP_MS apart. Worst case ~4 req/min,
-// well under the cloud's per-agent rate limit on the definitions route.
+// fetch attempts are at least MIN_GAP_MS apart. Until the first fetch that
+// works, the retries stay WARMUP_INTERVAL_MS apart (as often as the
+// heartbeat): an agent that started without a connection has nothing to do, or
+// only an old list, and must not wait minutes once the cloud is back. Worst
+// case ~4 req/min, well under the cloud's per-agent rate limit on the
+// definitions route.
+
+import { RETRY, waitBefore } from "./retry.ts";
 
 export const WARMUP_WINDOW_MS = 10 * 60_000;
-export const WARMUP_INTERVAL_MS = 30_000;
+export const WARMUP_INTERVAL_MS = RETRY.definitions.waitMs;
 export const STEADY_INTERVAL_MS = 5 * 60_000;
 export const MIN_GAP_MS = 10_000;
-export const MAX_BACKOFF_MS = 5 * 60_000;
+export const MAX_BACKOFF_MS = RETRY.definitions.maxWaitMs;
 // Versions are short opaque hex strings; anything else is ignored.
 const MAX_VERSION_LENGTH = 128;
 
@@ -92,6 +98,7 @@ export function createDefinitionsRefresher(opts: DefinitionsRefresherOptions): D
   let failures = 0;
   let fetches = 0;
   let sawNonEmpty = false;
+  let everFetched = false;
   // Version of the set the agent last applied (header, else the heartbeat
   // version known when that fetch started).
   let appliedVersion: string | null = null;
@@ -104,9 +111,10 @@ export function createDefinitionsRefresher(opts: DefinitionsRefresherOptions): D
   const inWarmup = (): boolean => !sawNonEmpty && now() - startedAt < warmupWindowMs;
 
   const retryDelay = (): number =>
-    failures === 0 ? 0 : Math.min(maxBackoffMs, warmupIntervalMs * 2 ** (failures - 1));
+    failures === 0 ? 0 : waitBefore({ waitMs: warmupIntervalMs, maxWaitMs: everFetched ? maxBackoffMs : warmupIntervalMs }, failures);
 
   const periodicDelay = (): number => {
+    if (failures > 0 && !everFetched) return retryDelay();
     const base = inWarmup() ? warmupIntervalMs : steadyIntervalMs;
     return failures === 0 ? base : Math.max(base, retryDelay());
   };
@@ -150,6 +158,7 @@ export function createDefinitionsRefresher(opts: DefinitionsRefresherOptions): D
       try {
         const out = await opts.fetchAndApply();
         failures = 0;
+        everFetched = true;
         if (out.count > 0) sawNonEmpty = true;
         appliedVersion =
           typeof out.version === "string" && out.version.length > 0 ? out.version : remoteAtStart;

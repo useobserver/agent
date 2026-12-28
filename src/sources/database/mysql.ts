@@ -10,6 +10,7 @@
 
 import crypto from "node:crypto";
 import mysql from "mysql2/promise";
+import { within } from "../../retry.ts";
 
 export interface MyQueryResult {
   ok: true;
@@ -130,7 +131,6 @@ export async function runQuery(
   }
   const dsn = stripMultipleStatements(dsnRaw);
   let connection: mysql.PoolConnection | null = null;
-  let raceTimer: ReturnType<typeof setTimeout> | undefined;
   let timedOutAbandoned = false;
   let inTransaction = false;
   try {
@@ -168,17 +168,9 @@ export async function runQuery(
       return conn.query(query);
     })();
     const timedOut = Symbol("timeout");
-    const raced = await Promise.race([
-      queryPromise,
-      new Promise<typeof timedOut>((resolve) => {
-        raceTimer = setTimeout(() => resolve(timedOut), statementTimeoutMs + RACE_SLACK_MS);
-      }),
-    ]);
+    const raced = await within(statementTimeoutMs + RACE_SLACK_MS, queryPromise, timedOut);
     if (raced === timedOut) {
       timedOutAbandoned = true;
-      Promise.resolve(queryPromise).catch(() => {
-        /* abandoned after client-side deadline */
-      });
       return { ok: false, reason: "db_timeout" };
     }
     const [rows] = raced as Awaited<typeof queryPromise>;
@@ -201,7 +193,6 @@ export async function runQuery(
   } catch (err) {
     return classifyMyError(err);
   } finally {
-    clearTimeout(raceTimer);
     try {
       if (timedOutAbandoned) {
         // In-flight query still owns the wire; releasing would hand a

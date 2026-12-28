@@ -18,6 +18,7 @@ import { parseAndExtract } from "./_json-path.ts";
 import { hasMtls, isCertExpiringSoon, loadMtlsMaterial, loadPemRef, type MtlsMaterial } from "./_mtls.ts";
 import { resolveHeaderRefs } from "./_header-refs.ts";
 import { classifyFetchError } from "./net-errors.ts";
+import { startLimit, withLimit } from "../retry.ts";
 
 // 10 MB cap on JSON bodies. Anything larger is almost certainly a
 // configuration mistake — extracting a single number out of a 10MB
@@ -119,19 +120,11 @@ export async function resolvesToMetadata(url: string, lookup: LookupAll = defaul
     return false;
   }
   if (!host || net.isIP(host) !== 0) return false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const answers = await Promise.race([
-      lookup(host),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("lookup timeout")), METADATA_LOOKUP_TIMEOUT_MS);
-      }),
-    ]);
+    const answers = await withLimit(METADATA_LOOKUP_TIMEOUT_MS, () => lookup(host));
     return answers.some((a) => isMetadataAddress(a.address));
   } catch {
     return false;
-  } finally {
-    if (timer) clearTimeout(timer);
   }
 }
 
@@ -240,8 +233,7 @@ export async function execute(config: HttpConfig): Promise<ProbeResult> {
     tlsOptions.ca = ca.pem;
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const limit = startLimit(timeoutMs);
   const start = Date.now();
 
   try {
@@ -258,7 +250,7 @@ export async function execute(config: HttpConfig): Promise<ProbeResult> {
       res = await fetch(currentUrl, {
         method,
         headers: reqHeaders,
-        signal: controller.signal,
+        signal: limit.signal,
         redirect: "manual",
         // Bun-specific knob — node-fetch ignores.
         tls: tlsOptions,
@@ -485,7 +477,7 @@ export async function execute(config: HttpConfig): Promise<ProbeResult> {
       ...(n.raw ? { metadata: { error_code: n.raw } } : {}),
     };
   } finally {
-    clearTimeout(timer);
+    limit.done();
   }
 }
 

@@ -1,6 +1,8 @@
 // Local write-ahead buffer for unsent metric payloads.
 //
-// SQLite-backed (bun:sqlite) so it survives agent restarts. On every
+// SQLite-backed (bun:sqlite) so it survives agent restarts. The same file
+// keeps the last list of checks, to start from when the cloud can't be
+// reached (last-definitions.ts). On every
 // failed cloud push the payload is appended; the drain controller
 // flushes with exponential backoff. Capped at MAX_ROWS rows: oldest
 // entries are evicted beyond the cap and the eviction is logged so
@@ -77,17 +79,21 @@ function moveAside(bufferPath: string, error: unknown): void {
 // No explicit index on id: `id INTEGER PRIMARY KEY` IS the rowid, so
 // the old idx_metric_buffer_id was redundant. Existing databases that
 // still carry it keep working — we just stop creating it.
-const CREATE_TABLE = `
+const CREATE_TABLES = `
   CREATE TABLE IF NOT EXISTS metric_buffer (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     payload TEXT NOT NULL,
     created_at INTEGER NOT NULL DEFAULT (unixepoch())
   );
+  CREATE TABLE IF NOT EXISTS kept (
+    name TEXT PRIMARY KEY,
+    text TEXT NOT NULL
+  );
 `;
 
 function openInMemory(): Database {
   const db = new Database(":memory:");
-  db.exec(CREATE_TABLE);
+  db.exec(CREATE_TABLES);
   return db;
 }
 
@@ -110,7 +116,7 @@ function openDatabase(bufferPath: string): Database {
       // Cheap corruption probe — touches page 1 so a bad file fails
       // here, at open time, not on the first enqueue mid-flight.
       db.prepare("SELECT count(*) AS n FROM sqlite_master").get();
-      db.exec(CREATE_TABLE);
+      db.exec(CREATE_TABLES);
       return db;
     } catch (error) {
       try {
@@ -163,6 +169,8 @@ export function createBuffer(bufferPath: string, { maxRows }: CreateBufferOption
       count,
       selectBatch: db.prepare("SELECT id, payload FROM metric_buffer ORDER BY id ASC LIMIT ?"),
       deleteById: db.prepare("DELETE FROM metric_buffer WHERE id = ?"),
+      kept: db.prepare("SELECT text FROM kept WHERE name = ?"),
+      keep: db.prepare("INSERT INTO kept (name, text) VALUES (?1, ?2) ON CONFLICT (name) DO UPDATE SET text = ?2 WHERE text <> ?2"),
       oldest: db.prepare("SELECT created_at FROM metric_buffer ORDER BY id ASC LIMIT 1"),
       enqueueTx: db.transaction((json: string): BufferEnqueueResult => {
         insert.run(json);
@@ -254,13 +262,23 @@ export function createBuffer(bufferPath: string, { maxRows }: CreateBufferOption
     run((c) => c.deleteById.run(id));
   }
 
+  function keep(name: string, text: string): void {
+    if (closed) return;
+    run((c) => c.keep.run(name, text));
+  }
+
+  function kept(name: string): string | null {
+    if (closed) return null;
+    return run((c) => c.kept.get(name) as { text: string } | null)?.text ?? null;
+  }
+
   function close(): void {
     if (closed) return;
     closed = true;
     conn.db.close();
   }
 
-  return { enqueue, size, oldestAgeSeconds, batches, ack, close, MAX_ROWS: cap };
+  return { enqueue, size, oldestAgeSeconds, batches, ack, keep, kept, close, MAX_ROWS: cap };
 }
 
 let singleton: BufferAccess | null = null;
@@ -279,6 +297,8 @@ const bufferAccess: BufferAccess = {
   oldestAgeSeconds: () => getSingleton().oldestAgeSeconds(),
   batches: (batchSize?: number) => getSingleton().batches(batchSize),
   ack: (id: number) => getSingleton().ack(id),
+  keep: (name, text) => getSingleton().keep(name, text),
+  kept: (name) => getSingleton().kept(name),
   close: () => {
     // Keep the (now closed) instance around instead of nulling it —
     // nulling let any later call resurrect a fresh DB after shutdown.

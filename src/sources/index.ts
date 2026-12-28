@@ -15,7 +15,7 @@
 // shape directly when they land.
 
 import { parsedConfigOf } from "./_validate.ts";
-import { DeadlineError, withDeadline } from "../deadline.ts";
+import { TimeLimitError, withLimit } from "../retry.ts";
 import { asPullSource, type Source, type SourceInstance } from "@observer/protocol";
 import type { AgentEnv, MetricDefinition, ProbeResult, ProbeSource, SourceType } from "../types.ts";
 import prometheus from "./prometheus.ts";
@@ -250,13 +250,13 @@ export async function execute(
   // scheduler's recordOutcome surfaces the typed reason; nothing is
   // logged here.
   try {
-    return await withDeadline(source.execute(parsedConfigOf(config), env), deadlineMs, "probe");
+    return await withLimit(deadlineMs, () => source.execute(parsedConfigOf(config), env), { what: "The check" });
   } catch (e) {
     return {
       value: null,
       timestamp: ts(),
       status_hint: "no_data",
-      reason: e instanceof DeadlineError ? "ETIMEDOUT" : "source_threw",
+      reason: e instanceof TimeLimitError ? "ETIMEDOUT" : "source_threw",
       metadata: { source_type: sourceType },
     };
   }

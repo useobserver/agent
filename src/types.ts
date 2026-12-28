@@ -52,6 +52,10 @@ export interface BufferAccess {
   oldestAgeSeconds(): number;
   batches(batchSize?: number): Generator<BufferRow[], void, unknown>;
   ack(id: number): void;
+  /** Keep one small text under a name, next to the unsent rows; it survives a restart. */
+  keep(name: string, text: string): void;
+  /** What was kept under the name, or null. */
+  kept(name: string): string | null;
   close(): void;
   readonly MAX_ROWS: number;
 }

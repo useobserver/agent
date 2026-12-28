@@ -20,6 +20,7 @@ import {
 } from "@observer/protocol";
 import { evaluate } from "../evaluator.ts";
 import type { AgentEnv, MetricDefinition, ProbeResult } from "../types.ts";
+import { within } from "../retry.ts";
 
 const OPS = new Set(["over", "under", "equal"]);
 
@@ -65,24 +66,8 @@ export function createProbeTestHandler(deps: ProbeTestDeps) {
     };
 
     const started = now();
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const timedOut = new Promise<ProbeResult>((resolve) => {
-      timer = setTimeout(
-        () => resolve({ value: null, timestamp: new Date().toISOString(), status_hint: "no_data", reason: "test_timeout" }),
-        timeoutMs,
-      );
-    });
-    let result: ProbeResult;
-    try {
-      result = await Promise.race([
-        deps.execute(def, deps.env()).catch(
-          (): ProbeResult => ({ value: null, timestamp: new Date().toISOString(), status_hint: "no_data", reason: "source_threw" }),
-        ),
-        timedOut,
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+    const noData = (reason: string): ProbeResult => ({ value: null, timestamp: new Date().toISOString(), status_hint: "no_data", reason });
+    const result = await within(timeoutMs, () => deps.execute(def, deps.env()).catch(() => noData("source_threw")), null) ?? noData("test_timeout");
     const latency = now() - started;
     const ev = evaluate(def, result);
     return {

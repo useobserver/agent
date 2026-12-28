@@ -13,6 +13,7 @@ import type { ProbeResult } from "../types.ts";
 import { validateWithSchema } from "./_validate.ts";
 import { aggregateDataPoint } from "./otlp/decode.ts";
 import { otlpWarmUpLeftMs, startOtlpReceiverOnce } from "./otlp/receiver.ts";
+import { sleep } from "../retry.ts";
 
 function validateConfig(config: unknown): null | string {
   return validateWithSchema(OtlpConfigSchema, config);
@@ -65,7 +66,7 @@ const otlpSource: Source<OtlpConfig> = {
       async read(): Promise<ProbeResult> {
         let result = readNow();
         while (!disposed && otlpWarmUpLeftMs() > 0 && !settled(result)) {
-          await new Promise((resolve) => setTimeout(resolve, Math.min(1_000, otlpWarmUpLeftMs())));
+          await sleep(Math.min(1_000, otlpWarmUpLeftMs()));
           result = readNow();
         }
         return result;

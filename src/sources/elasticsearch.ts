@@ -15,6 +15,7 @@ import { EsConfigSchema, type EsConfig } from "@observer/probe-config";
 import { validateWithSchema } from "./_validate.ts";
 import { classifyNetError, UNREACHABLE_REASONS as UNREACHABLE } from "./net-errors.ts";
 import { readProbeRef } from "./_ref-policy.ts";
+import { startLimit } from "../retry.ts";
 
 export function validateConfig(config: unknown): null | string {
   return validateWithSchema(EsConfigSchema, config);
@@ -146,12 +147,11 @@ export async function execute(config: EsConfig, _env: AgentEnv = {}): Promise<Pr
   // Force size:0 — we only want the aggregation, never the documents.
   const body = JSON.stringify({ ...(config.query as Record<string, unknown>), size: 0 });
 
-  const controller = new AbortController();
   const timeoutMs = config.timeout_ms ?? 10_000;
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const limit = startLimit(timeoutMs);
 
   try {
-    const res = await fetch(url, { method: "POST", headers: headerResult.headers, body, signal: controller.signal });
+    const res = await fetch(url, { method: "POST", headers: headerResult.headers, body, signal: limit.signal });
     if (!res.ok) {
       let detail = "";
       try {
@@ -200,7 +200,7 @@ export async function execute(config: EsConfig, _env: AgentEnv = {}): Promise<Pr
   } finally {
     // In finally — not right after fetch resolves — so the abort signal
     // also covers the body read (res.json/text can hang on a stalled stream).
-    clearTimeout(timer);
+    limit.done();
   }
 }
 
