@@ -94,6 +94,12 @@ export function parseProberHealth(raw: string | null | undefined): ProberHealth 
  */
 export const PROBER_ABSTAIN_REASONS = ["bot_challenge"] as const;
 
+/**
+ * The data center a prober woke up in, by airport code ("SIN"). Sent only by a
+ * prober that doesn't stay in one place; absent from one that runs on a server.
+ */
+export const PROBER_PLACE_HEADER = "Prober-Place";
+
 /** Version of the returned check set; send back as If-None-Match for a 304. */
 export const PROBER_CHECKS_VERSION_HEADER = "x-observer-prober-checks-version";
 

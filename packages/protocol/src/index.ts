@@ -103,6 +103,7 @@ export {
   PROBER_STATE_HEADER,
   PROBER_STATES,
   PROBER_HEALTH_HEADER,
+  PROBER_PLACE_HEADER,
   PROBER_HEALTH_KEYS,
   formatProberHealth,
   parseProberHealth,
