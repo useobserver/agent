@@ -57,6 +57,8 @@ export const PROBE_TEST_SOURCE_TYPES = [
   "datadog",
   "gcp_monitoring",
   "azure_monitor",
+  // Agent 1.11.0+; the same.
+  "domain_expiry",
 ] as const;
 export type ProbeTestSourceType = (typeof PROBE_TEST_SOURCE_TYPES)[number];
 

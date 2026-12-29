@@ -50,6 +50,8 @@ export function describeTarget(d: Pick<MetricDefinition, "source_type" | "source
       return at(c.host, c.port ?? 443);
     case "dns":
       return `${text(c.record_type) || "A"} ${text(c.domain)}`.trim();
+    case "domain_expiry":
+      return text(c.domain);
     case "icmp":
       return text(c.host);
     case "grpc":

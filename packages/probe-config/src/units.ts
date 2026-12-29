@@ -46,6 +46,7 @@ export const PROBE_VALUE_UNITS: Readonly<Record<ProbeType, UnitEntry>> = Object.
   tcp: { unit: "ms", description: "TCP connect time in milliseconds" },
   dns: { unit: "ms", description: "DNS resolve time in milliseconds" },
   tls_cert: { unit: "days", description: "days until the certificate expires" },
+  domain_expiry: { unit: "days", description: "days until the domain name's registration runs out" },
   icmp: {
     unit: "ms",
     description: "average round-trip time in milliseconds",

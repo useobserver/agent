@@ -5,6 +5,8 @@ The image tags `1`, `1.x` and `latest` track the newest 1.x release.
 
 ## Unreleased
 
+- The agent can watch when a domain name runs out. It asks the registry twice a day and reports the days that are left. Some country endings, .de among them, do not publish the date; the check then says so.
+
 ## 1.10.0 (2026-12-28)
 
 This release is about trust: you can see at a glance whether the agent works, and it loses fewer results when the network or the machine lets it down. There is nothing to change when you upgrade. Settings, ports and image tags stay the same.

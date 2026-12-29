@@ -1,0 +1,20 @@
+{
+  "type": "object",
+  "properties": {
+    "domain": {
+      "type": "string",
+      "maxLength": 253,
+      "pattern": "^(?:[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]{0,61}[\\p{L}\\p{N}])?\\.)+[\\p{L}\\p{N}-]{2,63}\\.?$"
+    },
+    "timeout_ms": {
+      "default": 15000,
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 60000
+    }
+  },
+  "required": [
+    "domain"
+  ],
+  "additionalProperties": false
+}

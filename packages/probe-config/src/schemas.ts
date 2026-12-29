@@ -340,6 +340,21 @@ export const TlsCertConfigSchema = z
     path: ["warn_days"],
   });
 
+// runtime: shipped (agent 1.11.0)
+//
+// Days until a domain name's registration runs out, asked at its registry
+// (RDAP, else WHOIS). `domain` may be a host under it. The agent keeps an
+// answer for half a day, so a short interval asks the registry no more often.
+export const DomainExpiryConfigSchema = z
+  .object({
+    domain: z
+      .string()
+      .max(253)
+      .regex(/^(?:[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?\.)+[\p{L}\p{N}-]{2,63}\.?$/u, "a domain name, like example.com"),
+    timeout_ms: timeoutMs.default(15_000),
+  })
+  .strict();
+
 // runtime: shipped (shells out to the system ping)
 //
 // host MUST NOT start with "-" (would be read as a ping flag when
@@ -744,6 +759,7 @@ export type HttpConfig = z.infer<typeof HttpConfigSchema>;
 export type TcpConfig = z.infer<typeof TcpConfigSchema>;
 export type DnsConfig = z.infer<typeof DnsConfigSchema>;
 export type TlsCertConfig = z.infer<typeof TlsCertConfigSchema>;
+export type DomainExpiryConfig = z.infer<typeof DomainExpiryConfigSchema>;
 export type IcmpConfig = z.infer<typeof IcmpConfigSchema>;
 export type GrpcConfig = z.infer<typeof GrpcConfigSchema>;
 export type WebsocketConfig = z.infer<typeof WebsocketConfigSchema>;

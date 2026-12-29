@@ -196,7 +196,7 @@ function fill(el) { el.replaceChildren.apply(el, Array.prototype.slice.call(argu
 // ── Words and numbers ──
 var STATUS = { healthy: "Healthy", degraded: "Degraded", unhealthy: "Unhealthy", no_data: "No data", waiting: "Waiting" };
 var ORDER = { unhealthy: 0, degraded: 1, no_data: 2, waiting: 3, healthy: 4 };
-var KIND = { http: "HTTP", mtls_http: "HTTP, mutual TLS", tcp: "TCP", dns: "DNS", tls_cert: "Certificate", icmp: "Ping", grpc: "gRPC", websocket: "WebSocket", database: "Database", prometheus: "Prometheus", otlp: "OpenTelemetry", cloudwatch: "CloudWatch", loki: "Loki", elasticsearch: "Elasticsearch", custom: "Custom probe", host: "This host", datadog: "Datadog", gcp_monitoring: "Google Cloud", azure_monitor: "Azure Monitor" };
+var KIND = { http: "HTTP", mtls_http: "HTTP, mutual TLS", tcp: "TCP", dns: "DNS", tls_cert: "Certificate", domain_expiry: "Domain name", icmp: "Ping", grpc: "gRPC", websocket: "WebSocket", database: "Database", prometheus: "Prometheus", otlp: "OpenTelemetry", cloudwatch: "CloudWatch", loki: "Loki", elasticsearch: "Elasticsearch", custom: "Custom probe", host: "This host", datadog: "Datadog", gcp_monitoring: "Google Cloud", azure_monitor: "Azure Monitor" };
 var SIGN = { over: "over", under: "under", equal: "exactly" };
 function num(n) {
   if (n == null) return "";

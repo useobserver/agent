@@ -23,6 +23,7 @@ import http from "./http.ts";
 import tcp from "./tcp.ts";
 import dns from "./dns.ts";
 import tls_cert from "./tls_cert.ts";
+import domain_expiry from "./domain_expiry.ts";
 import icmp from "./icmp.ts";
 import grpc from "./grpc.ts";
 import websocket from "./websocket.ts";
@@ -52,6 +53,7 @@ export const SOURCES: Partial<Record<SourceType, ProbeSource<any>>> = {
   tcp,
   dns,
   tls_cert,
+  domain_expiry,
   icmp,
   grpc,
   websocket,

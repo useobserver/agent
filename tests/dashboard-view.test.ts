@@ -12,6 +12,7 @@ describe("what a check looks at", () => {
     ["tcp", { host: "db.internal", port: 5432 }, "db.internal:5432"],
     ["tls_cert", { host: "shop.example" }, "shop.example:443"],
     ["dns", { domain: "shop.example", record_type: "MX" }, "MX shop.example"],
+    ["domain_expiry", { domain: "shop.example" }, "shop.example"],
     ["icmp", { host: "10.0.0.1" }, "10.0.0.1"],
     ["grpc", { host: "api.internal", port: 50051, service: "orders" }, "api.internal:50051 orders"],
     ["database", { kind: "postgres", connection_string_ref: "OBSERVER_DB", query: "select 1" }, "postgres OBSERVER_DB"],

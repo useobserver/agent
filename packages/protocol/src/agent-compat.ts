@@ -37,6 +37,7 @@ export const SOURCE_TYPE_MIN_AGENT_VERSION: Readonly<Record<SourceType, string>>
   datadog: "1.8.0",
   gcp_monitoring: "1.8.0",
   azure_monitor: "1.8.0",
+  domain_expiry: "1.11.0",
 });
 
 /**

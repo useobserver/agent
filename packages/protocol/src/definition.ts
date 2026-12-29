@@ -24,6 +24,7 @@ export const AGENT_SOURCE_TYPES = Object.freeze([
   "datadog",
   "gcp_monitoring",
   "azure_monitor",
+  "domain_expiry",
 ] as const);
 
 export type SourceType = (typeof AGENT_SOURCE_TYPES)[number];

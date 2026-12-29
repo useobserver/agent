@@ -314,6 +314,7 @@ type and reports the sample value below.
 | `tcp`           | shipped    | connect_time_ms                                      |
 | `dns`           | shipped    | resolve_time_ms                                      |
 | `tls_cert`      | shipped    | days_until_expiry                                    |
+| `domain_expiry` | shipped    | days until the domain name runs out                  |
 | `icmp`          | shipped    | latency ms / packet loss % / reachability            |
 | `grpc`          | shipped    | health state / Check latency ms                      |
 | `websocket`     | shipped    | handshake ms / round-trip ms / connection            |

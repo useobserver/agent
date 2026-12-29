@@ -546,6 +546,28 @@ export const AGENT_REASONS: Record<string, ReasonCopy> = {
     tone: "warn",
   },
 
+  // Domain name expiry
+  domain_not_found: {
+    label: "Domain not registered",
+    hint: "The registry does not know this name. Check how it is written.",
+    tone: "error",
+  },
+  domain_expiry_unpublished: {
+    label: "The registry does not publish the date",
+    hint: "Some country endings, .de among them, keep the expiry date to themselves. Your registrar can remind you instead.",
+    tone: "warn",
+  },
+  domain_lookup_rate_limited: {
+    label: "The registry asks us to slow down",
+    hint: "Too many questions came from this address. The agent asks again in a quarter of an hour.",
+    tone: "warn",
+  },
+  domain_lookup_failed: {
+    label: "The registry did not answer properly",
+    hint: "The agent asks again in a quarter of an hour. It needs to reach data.iana.org and the registry over HTTPS, and TCP port 43 for endings without RDAP.",
+    tone: "warn",
+  },
+
   // JSON path extraction
   json_parse_failed: {
     label: "Response body isn't valid JSON",

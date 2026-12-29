@@ -25,6 +25,8 @@ export const PROBE_TYPES = Object.freeze([
   "datadog",
   "gcp_monitoring",
   "azure_monitor",
+  // Days until a domain name runs out (agent 1.11.0).
+  "domain_expiry",
   "manual",
   // Cloud-evaluated, agentless: jobs ping a per-check URL and the cloud
   // flags them late / failed (apps/web lib/heartbeat).

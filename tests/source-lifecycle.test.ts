@@ -150,6 +150,7 @@ describe("Source lifecycle", () => {
       "database",
       "datadog",
       "dns",
+      "domain_expiry",
       "elasticsearch",
       "gcp_monitoring",
       "grpc",
