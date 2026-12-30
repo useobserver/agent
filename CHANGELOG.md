@@ -6,6 +6,7 @@ The image tags `1`, `1.x` and `latest` track the newest 1.x release.
 ## Unreleased
 
 - The agent can watch when a domain name runs out. It asks the registry twice a day and reports the days that are left. Some country endings, .de among them, do not publish the date; the check then says so.
+- On the agent's own page, an opened check no longer squeezes the list on a phone.
 
 ## 1.10.0 (2026-12-28)
 

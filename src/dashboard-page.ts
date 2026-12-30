@@ -178,7 +178,7 @@ var POLL_MS = 5000, FIRST = 100;
 var $ = function (id) { return document.getElementById(id); };
 var last = null, skew = 0, lost = false;
 var filter = "all", term = "", all = false, loudOnly = false;
-var open = new Set(), rows = new Map();
+var open = new Set(), rows = new Map(), narrow = matchMedia("(max-width: 820px)");
 
 function h(tag, props) {
   var el = document.createElement(tag);
@@ -188,7 +188,7 @@ function h(tag, props) {
     else if (k === "on") for (var e in props.on) el.addEventListener(e, props.on[e]);
     else el.setAttribute(k === "cls" ? "class" : k, props[k] === true ? "" : props[k]);
   }
-  for (var i = 2; i < arguments.length; i++) if (arguments[i] != null) el.append(arguments[i]);
+  for (var i = 2; i < arguments.length; i++) if (arguments[i] != null && arguments[i] !== false) el.append(arguments[i]);
   return el;
 }
 function fill(el) { el.replaceChildren.apply(el, Array.prototype.slice.call(arguments, 1).filter(function (x) { return x != null; })); }
@@ -308,7 +308,7 @@ function rowOf(d, brief) {
     h("td", { cls: "c-runs" }, runsOf(d)),
     h("td", { cls: "c-value" }, d.last_value == null || st === "no_data" ? h("span", { cls: "dim", text: "–" }) : h("span", null, num(d.last_value), d.unit ? h("span", { cls: "unit", text: " " + d.unit }) : null), h("span", { cls: "word", text: STATUS[st] || st })),
     h("td", { cls: "c-when dim" }, aged(d.last_at, "", "Not yet"))));
-  if (isOpen) body.append(h("tr", { cls: "more" }, h("td", { colspan: 5 }, h("dl", null,
+  if (isOpen) body.append(h("tr", { cls: "more" }, h("td", { colspan: narrow.matches ? 3 : 5 }, h("dl", null,
     pair("Kind", KIND[d.source_type] || d.source_type),
     pair("Looks at", d.target && h("span", { cls: "mono", text: d.target })),
     pair("Runs", every(d.interval_minutes)),
@@ -345,7 +345,7 @@ function drawChecks(s) {
   // Only rows that changed are drawn again: hover, focus and selection stay.
   var seen = new Set(), at = $("table").tHead, brief = bad > 8;
   cut.forEach(function (d) {
-    var sig = JSON.stringify(d) + open.has(d.id) + brief, r = rows.get(d.id);
+    var sig = JSON.stringify(d) + open.has(d.id) + brief + narrow.matches, r = rows.get(d.id);
     seen.add(d.id);
     if (!r || r.sig !== sig) {
       var el = rowOf(d, brief), focused = r && r.el.contains(document.activeElement);

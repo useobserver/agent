@@ -554,7 +554,7 @@ export const AGENT_REASONS: Record<string, ReasonCopy> = {
   },
   domain_expiry_unpublished: {
     label: "The registry does not publish the date",
-    hint: "Some country endings, .de among them, keep the expiry date to themselves. Your registrar can remind you instead.",
+    hint: "Some country endings, .de and .es among them, keep the expiry date to themselves. Your registrar can remind you instead.",
     tone: "warn",
   },
   domain_lookup_rate_limited: {
