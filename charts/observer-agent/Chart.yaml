@@ -4,9 +4,9 @@ description: Observer Agent. Runs your checks inside your network and sends the 
 type: application
 # Chart version: independent semver. Bump the patch version with every agent
 # release (together with appVersion) and on chart-only fixes.
-version: 0.1.8
+version: 0.1.9
 # The agent version (apps/agent/package.json). tests/chart-version.test.ts enforces it.
-appVersion: "1.10.0"
+appVersion: "1.11.0"
 kubeVersion: ">=1.29.0-0"
 home: https://use.observer
 sources:
@@ -28,9 +28,9 @@ annotations:
     - name: Source
       url: https://github.com/useobserver/agent
   artifacthub.io/changes: |
-    - kind: changed
-      description: Observer Agent 1.10.0, with a new dashboard that names your checks and says what is wrong, and fewer lost results when the connection to Observer fails
+    - kind: added
+      description: Observer Agent 1.11.0, which can watch when your domain names run out
   artifacthub.io/images: |
     - name: agent
-      image: ghcr.io/useobserver/agent:1.10.0
+      image: ghcr.io/useobserver/agent:1.11.0
   artifacthub.io/containsSecurityUpdates: "false"

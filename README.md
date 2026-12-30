@@ -93,7 +93,7 @@ reached Observer.
   reached goes on with them. Without a volume on `/data` both are lost with
   the container.
 - **Tags.** `:1` is the latest 1.x release. Pin an exact version such as
-  `:1.10.0` if you want upgrades to be explicit. `latest` moves only on
+  `:1.11.0` if you want upgrades to be explicit. `latest` moves only on
   release tags. Each release on the Releases page also ships standalone
   binaries with a `SHA256SUMS.txt` checksum file (named `SHA256SUMS` before
   1.6.0).

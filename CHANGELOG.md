@@ -5,8 +5,21 @@ The image tags `1`, `1.x` and `latest` track the newest 1.x release.
 
 ## Unreleased
 
-- The agent can watch when a domain name runs out. It asks the registry twice a day and reports the days that are left. Some country endings, .de among them, do not publish the date; the check then says so.
-- On the agent's own page, an opened check no longer squeezes the list on a phone.
+## 1.11.0 (2026-12-30)
+
+This release lets the agent watch when your domain names run out. There is nothing to change when you upgrade. The new check appears under **Add a metric** with the next update of the console, and agents on this version are ready for it.
+
+### Domain names that run out
+
+- The agent asks a domain's registry twice a day and reports how many days are left, so a forgotten renewal shows up while there is still time.
+- You can give it the address of a service, such as `status.example.com`. It finds the domain behind it.
+- When a registry cannot be reached, the last date it gave counts for up to a week.
+- Some country endings, `.de` among them, do not publish the date. The check says so.
+- Behind a firewall, let the agent reach `data.iana.org` and the registries over HTTPS, and TCP port 43 for the country endings that only answer there.
+
+### The agent's own page on a phone
+
+- An opened check no longer squeezes the list. Before, it also showed the word "false" where it had nothing to say.
 
 ## 1.10.0 (2026-12-28)
 

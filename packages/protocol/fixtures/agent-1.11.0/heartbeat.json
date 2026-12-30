@@ -1,0 +1,26 @@
+{
+  "method": "POST",
+  "path": "/api/agent/heartbeat",
+  "query": {},
+  "has_agent_key": true,
+  "content_type": "application/json",
+  "body": {
+    "version": "1.11.0",
+    "uptime_seconds": 0,
+    "buffer_size": 0,
+    "buffer_oldest_age_seconds": 0,
+    "queue_depth": 0,
+    "queue_oldest_age_seconds": 0,
+    "queue_capacity": 200000,
+    "agent_started_at": "2026-12-30T15:30:04.193Z",
+    "sent_at": "2026-12-30T15:30:04.250Z",
+    "source_types_active": [],
+    "custom_probes": [],
+    "build": {
+      "channel": "source",
+      "commit": null,
+      "source_hash": "23476db77010b2a05864c23b7a2d4db2b4aa14298bc50c24d13c2eda12ebe5c1"
+    },
+    "hostname": "fixture-host"
+  }
+}
