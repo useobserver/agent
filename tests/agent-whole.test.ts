@@ -31,7 +31,9 @@ const cloud = Bun.serve({
           source_type: "http",
           source_config: { url: `http://127.0.0.1:${cloud.port}/shop?key=secret`, method: "GET", timeout_ms: 2000 },
           interval: 1,
-          interval_agent_push: 10,
+          // A week: the first push has a random place in its interval, and one within
+          // the seconds of this test would be a second result.
+          interval_agent_push: 10_080,
           healthy_operation: "under",
           healthy_value: 5000,
           unhealthy_operation: "over",

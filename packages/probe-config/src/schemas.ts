@@ -11,12 +11,13 @@
 import { z } from "zod";
 import { checkDatabaseQuery } from "./database";
 
-// Status-flip dwell bounds (dwell_seconds_to_breach / dwell_seconds_to_recover
-// on a metric definition). Single source of truth for every surface that
+// Status-flip dwell bounds (dwell_seconds_to_breach / _to_degraded /
+// _to_recover on a metric definition). Single source of truth for every surface that
 // writes these values, so out-of-range input is rejected identically
 // everywhere.
 export const DWELL_SECONDS_MIN = 0; // 0 = flip on the next confirming sample
-export const DWELL_SECONDS_MAX = 3600;
+// Two hours: a check that runs once an hour can wait for a second reading.
+export const DWELL_SECONDS_MAX = 7200;
 export const DWELL_BREACH_DEFAULT = 180;
 export const DWELL_RECOVER_DEFAULT = 300;
 export const dwellSecondsSchema = z.coerce
