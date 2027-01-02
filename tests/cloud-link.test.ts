@@ -43,6 +43,13 @@ describe("what is wrong, in words", () => {
     });
   }
 
+  test("an API key in place of the agent's own is named", async () => {
+    const wrong = await explainCloudError(http(401), URL_, "obs_pub_abc");
+    expect(wrong).toMatchObject({ code: "key_refused", certain: true, title: "AGENT_KEY holds an API key, not an agent's key" });
+    expect(wrong.text).not.toContain("abc");
+    expect((await explainCloudError(http(401), URL_, "obs_live_abc")).title).toBe("Observer does not accept this agent's key");
+  });
+
   test("a lost connection names the host and port to open", async () => {
     const p = await explainCloudError(Object.assign(new Error("x"), { code: "ECONNRESET" }), "http://observer.local:8080");
     expect(p.text).toContain("observer.local on port 8080");

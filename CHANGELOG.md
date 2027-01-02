@@ -5,6 +5,11 @@ The image tags `1`, `1.x` and `latest` track the newest 1.x release.
 
 ## Unreleased
 
+### Clearer answers about the key
+
+- When `AGENT_KEY` holds an API key instead of an agent's key, the agent's page and its log say so and name the key to use. Before, they only said that the key was not accepted.
+- When `AGENT_KEY` is missing, the message says where to find it.
+
 ## 1.11.0 (2026-12-30)
 
 This release lets the agent watch when your domain names run out. There is nothing to change when you upgrade. The new check appears under **Add a metric** with the next update of the console, and agents on this version are ready for it.

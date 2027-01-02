@@ -41,7 +41,12 @@ export function isReceipt(body: unknown): boolean {
   return Array.isArray(body) || typeof (body as { accepted?: unknown } | null)?.accepted === "number";
 }
 
-export async function explainCloudError(error: unknown, cloudUrl: string): Promise<CloudProblem> {
+/** What keys for the public API begin with. An agent's begin with obs_live_. */
+const API_KEY_PREFIX = "obs_pub_";
+const WRONG_KEY_TEXT =
+  "Keys that begin with obs_pub_ are for the API. Copy the key from the agent's page in Observer, set it as AGENT_KEY and restart the agent.";
+
+export async function explainCloudError(error: unknown, cloudUrl: string, key?: string): Promise<CloudProblem> {
   const e = error as CloudError;
   const say = (code: string, title: string, text: string, certain = true): CloudProblem => ({ code, title, text, certain });
   if (e?.code === AGENT_SUSPENDED_CODE) {
@@ -68,6 +73,7 @@ export async function explainCloudError(error: unknown, cloudUrl: string): Promi
   }
   switch (status) {
     case 401:
+      if (key?.startsWith(API_KEY_PREFIX)) return say("key_refused", "AGENT_KEY holds an API key, not an agent's key", WRONG_KEY_TEXT);
       return say(
         "key_refused",
         "Observer does not accept this agent's key",

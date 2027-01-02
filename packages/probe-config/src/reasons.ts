@@ -559,12 +559,12 @@ export const AGENT_REASONS: Record<string, ReasonCopy> = {
   },
   domain_lookup_rate_limited: {
     label: "The registry asks us to slow down",
-    hint: "Too many questions came from this address. The agent asks again in a quarter of an hour.",
+    hint: "Too many questions came from one address. It is asked again in a quarter of an hour.",
     tone: "warn",
   },
   domain_lookup_failed: {
     label: "The registry did not answer properly",
-    hint: "The agent asks again in a quarter of an hour. It needs to reach data.iana.org and the registry over HTTPS, and TCP port 43 for endings without RDAP.",
+    hint: "It is asked again in a quarter of an hour. An agent needs to reach data.iana.org and the registry over HTTPS, and TCP port 43 for endings without RDAP.",
     tone: "warn",
   },
 

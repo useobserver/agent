@@ -133,7 +133,7 @@ if (PROMETHEUS_SERVER_URL) {
   else console.log(`[INFO] Prometheus auth: ${describePrometheusAuth(promAuth)}`);
 }
 if (!AGENT_KEY) {
-  console.error("[ERROR] AGENT_KEY is mandatory.");
+  console.error("[ERROR] AGENT_KEY is not set. Copy the agent's key from its page in Observer (Agents) and start the agent with it.");
   process.exit(1);
 }
 
@@ -467,7 +467,7 @@ const postBatchToCloud = async (payloads: unknown[]): Promise<unknown> => {
   } catch (error) {
     // The fence has its own words (key_in_use); these results are dropped.
     if (refusedForGood(error) && (error as CloudError).status !== 409) counters.refused += payloads.length;
-    sendProblem = (await explainCloudError(error, CLOUD_SERVER_URL)).title;
+    sendProblem = (await explainCloudError(error, CLOUD_SERVER_URL, AGENT_KEY)).title;
     lastPostAt = new Date().toISOString();
     lastPostOk = false;
     lastPostError = error instanceof Error ? error.message : String(error);
@@ -606,7 +606,7 @@ const sendHeartbeat = async (): Promise<void> => {
     lastHeartbeatOk = false;
     lastHeartbeatError = error instanceof Error ? error.message : String(error);
     if (isVerbose) log("WARN", "Heartbeat failed: " + lastHeartbeatError, null);
-    cloudLink.failed(await explainCloudError(error, CLOUD_SERVER_URL));
+    cloudLink.failed(await explainCloudError(error, CLOUD_SERVER_URL, AGENT_KEY));
   }
 };
 
@@ -915,7 +915,7 @@ const applyDefinitions = async (metricDefinitions: MetricDefinition[]): Promise<
 // and dashboard stay up, and the operator sees the error on the dashboard.
 async function noteDefinitionsError(error: unknown): Promise<void> {
   counters.errors += 1;
-  const problem = await explainCloudError(error, CLOUD_SERVER_URL);
+  const problem = await explainCloudError(error, CLOUD_SERVER_URL, AGENT_KEY);
   definitionsProblem = problem.title;
   if (isVerbose) log("WARN", `The list of checks could not be read: ${error instanceof Error ? error.message : String(error)}`);
   // When the heartbeat fails the same way, the log has the whole story already;
